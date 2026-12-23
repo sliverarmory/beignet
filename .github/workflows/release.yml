@@ -19,7 +19,7 @@ env:
 
 jobs:
   genstager:
-    name: Generate stager (darwin/arm64)
+    name: Generate stagers (darwin/arm64 + darwin/amd64)
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: macos-14
     timeout-minutes: 20
@@ -35,24 +35,28 @@ jobs:
           go-version-file: go.mod
 
       - name: Install Zig
-        run: brew install zig
+        uses: ./.github/actions/setup-zig
 
       - name: Generate embedded loader
-        run: go generate ./internal/stager
+        run: make generate
 
       - name: Verify stager
         run: |
           set -euo pipefail
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            test -s "internal/stager/stager_darwin_${arch}.bin"
+            test -s "internal/stager/stager_darwin_${arch}_gen.go"
+          done
 
       - name: Upload stager
         uses: actions/upload-artifact@v4
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: |
             internal/stager/stager_darwin_arm64.bin
             internal/stager/stager_darwin_arm64_gen.go
+            internal/stager/stager_darwin_amd64.bin
+            internal/stager/stager_darwin_amd64_gen.go
           if-no-files-found: error
           retention-days: 5
 
@@ -92,25 +96,21 @@ jobs:
       - name: Download stager
         uses: actions/download-artifact@v5
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: .stager-artifact
 
       - name: Install stager
         run: |
           set -euo pipefail
-          rm -f internal/stager/stager_darwin_arm64.bin internal/stager/stager_darwin_arm64_gen.go
-
-          bin_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64.bin' -print -quit)"
-          go_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64_gen.go' -print -quit)"
-
-          test -n "${bin_path}"
-          test -n "${go_path}"
-
-          cp "${bin_path}" internal/stager/stager_darwin_arm64.bin
-          cp "${go_path}" internal/stager/stager_darwin_arm64_gen.go
-
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            for suffix in .bin _gen.go; do
+              file="stager_darwin_${arch}${suffix}"
+              source="$(find .stager-artifact -type f -name "${file}" -print -quit)"
+              test -n "${source}"
+              test -s "${source}"
+              cp "${source}" "internal/stager/${file}"
+            done
+          done
 
       - name: Go Build
         run: |
@@ -156,25 +156,21 @@ jobs:
       - name: Download stager
         uses: actions/download-artifact@v5
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: .stager-artifact
 
       - name: Install stager
         run: |
           set -euo pipefail
-          rm -f internal/stager/stager_darwin_arm64.bin internal/stager/stager_darwin_arm64_gen.go
-
-          bin_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64.bin' -print -quit)"
-          go_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64_gen.go' -print -quit)"
-
-          test -n "${bin_path}"
-          test -n "${go_path}"
-
-          cp "${bin_path}" internal/stager/stager_darwin_arm64.bin
-          cp "${go_path}" internal/stager/stager_darwin_arm64_gen.go
-
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            for suffix in .bin _gen.go; do
+              file="stager_darwin_${arch}${suffix}"
+              source="$(find .stager-artifact -type f -name "${file}" -print -quit)"
+              test -n "${source}"
+              test -s "${source}"
+              cp "${source}" "internal/stager/${file}"
+            done
+          done
 
       - name: Go Build
         run: |
@@ -215,25 +211,21 @@ jobs:
       - name: Download stager
         uses: actions/download-artifact@v5
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: .stager-artifact
 
       - name: Install stager
         run: |
           set -euo pipefail
-          rm -f internal/stager/stager_darwin_arm64.bin internal/stager/stager_darwin_arm64_gen.go
-
-          bin_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64.bin' -print -quit)"
-          go_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64_gen.go' -print -quit)"
-
-          test -n "${bin_path}"
-          test -n "${go_path}"
-
-          cp "${bin_path}" internal/stager/stager_darwin_arm64.bin
-          cp "${go_path}" internal/stager/stager_darwin_arm64_gen.go
-
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            for suffix in .bin _gen.go; do
+              file="stager_darwin_${arch}${suffix}"
+              source="$(find .stager-artifact -type f -name "${file}" -print -quit)"
+              test -n "${source}"
+              test -s "${source}"
+              cp "${source}" "internal/stager/${file}"
+            done
+          done
 
       - name: Go Build
         run: |
@@ -274,25 +266,21 @@ jobs:
       - name: Download stager
         uses: actions/download-artifact@v5
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: .stager-artifact
 
       - name: Install stager
         run: |
           set -euo pipefail
-          rm -f internal/stager/stager_darwin_arm64.bin internal/stager/stager_darwin_arm64_gen.go
-
-          bin_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64.bin' -print -quit)"
-          go_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64_gen.go' -print -quit)"
-
-          test -n "${bin_path}"
-          test -n "${go_path}"
-
-          cp "${bin_path}" internal/stager/stager_darwin_arm64.bin
-          cp "${go_path}" internal/stager/stager_darwin_arm64_gen.go
-
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            for suffix in .bin _gen.go; do
+              file="stager_darwin_${arch}${suffix}"
+              source="$(find .stager-artifact -type f -name "${file}" -print -quit)"
+              test -n "${source}"
+              test -s "${source}"
+              cp "${source}" "internal/stager/${file}"
+            done
+          done
 
       - name: Go Build
         run: |
@@ -338,25 +326,21 @@ jobs:
       - name: Download stager
         uses: actions/download-artifact@v5
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: .stager-artifact
 
       - name: Install stager
         run: |
           set -euo pipefail
-          rm -f internal/stager/stager_darwin_arm64.bin internal/stager/stager_darwin_arm64_gen.go
-
-          bin_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64.bin' -print -quit)"
-          go_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64_gen.go' -print -quit)"
-
-          test -n "${bin_path}"
-          test -n "${go_path}"
-
-          cp "${bin_path}" internal/stager/stager_darwin_arm64.bin
-          cp "${go_path}" internal/stager/stager_darwin_arm64_gen.go
-
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            for suffix in .bin _gen.go; do
+              file="stager_darwin_${arch}${suffix}"
+              source="$(find .stager-artifact -type f -name "${file}" -print -quit)"
+              test -n "${source}"
+              test -s "${source}"
+              cp "${source}" "internal/stager/${file}"
+            done
+          done
 
       - name: Go Build
         run: |
@@ -402,25 +386,21 @@ jobs:
       - name: Download stager
         uses: actions/download-artifact@v5
         with:
-          name: stager-darwin-arm64
+          name: stagers-darwin
           path: .stager-artifact
 
       - name: Install stager
         run: |
           set -euo pipefail
-          rm -f internal/stager/stager_darwin_arm64.bin internal/stager/stager_darwin_arm64_gen.go
-
-          bin_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64.bin' -print -quit)"
-          go_path="$(find .stager-artifact -type f -name 'stager_darwin_arm64_gen.go' -print -quit)"
-
-          test -n "${bin_path}"
-          test -n "${go_path}"
-
-          cp "${bin_path}" internal/stager/stager_darwin_arm64.bin
-          cp "${go_path}" internal/stager/stager_darwin_arm64_gen.go
-
-          test -f internal/stager/stager_darwin_arm64.bin
-          test -f internal/stager/stager_darwin_arm64_gen.go
+          for arch in arm64 amd64; do
+            for suffix in .bin _gen.go; do
+              file="stager_darwin_${arch}${suffix}"
+              source="$(find .stager-artifact -type f -name "${file}" -print -quit)"
+              test -n "${source}"
+              test -s "${source}"
+              cp "${source}" "internal/stager/${file}"
+            done
+          done
 
       - name: Go Build
         run: |

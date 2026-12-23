@@ -1,0 +1,80 @@
+name: macOS Sliver E2E
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sliver-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mtls:
+    name: mTLS session and ping (${{ matrix.runner }}, ${{ matrix.arch }}, raw + aPLib)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          # GitHub's macOS 27 arm64 image is named for its Xcode version.
+          - runner: xcode-27
+            arch: arm64
+          - runner: macos-15-intel
+            arch: amd64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          # Matches the pinned Sliver compiler assets and satisfies both modules.
+          go-version: '1.27.5'
+
+      - name: Set up Zig
+        uses: ./.github/actions/setup-zig
+
+      - name: Cache Sliver compiler assets
+        uses: actions/cache@v4
+        with:
+          path: .e2e/assets
+          key: sliver-assets-${{ hashFiles('testdata/sliver/revision', '.zig-version') }}
+
+      - name: Regenerate both embedded loaders
+        run: make generate
+
+      - name: Run Beignet tests
+        id: unit
+        continue-on-error: true
+        run: make test
+
+      - name: Verify mTLS sessions and ping for both compression modes
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          RESULTS_DIR: ${{ github.workspace }}/.e2e/results
+        run: ./scripts/test-sliver-e2e.sh
+
+      - name: Upload E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sliver-e2e-${{ matrix.runner }}-${{ matrix.arch }}
+          path: .e2e/results
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Require passing Beignet tests
+        if: always() && steps.unit.outcome != 'success'
+        run: exit 1

@@ -1,0 +1,19 @@
+name: Set up Zig
+description: Install the Zig release pinned in .zig-version.
+runs:
+  using: composite
+  steps:
+    - name: Read Zig version
+      id: version
+      shell: bash
+      run: echo "version=$(cat "${GITHUB_WORKSPACE}/.zig-version")" >> "${GITHUB_OUTPUT}"
+
+    # Uses community mirrors and verifies Zig's release signature.
+    - name: Install Zig
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: ${{ steps.version.outputs.version }}
+
+    - name: Verify Zig version
+      shell: bash
+      run: test "$(zig version)" = "$(cat "${GITHUB_WORKSPACE}/.zig-version")"

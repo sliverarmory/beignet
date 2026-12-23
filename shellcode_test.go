@@ -28,12 +28,35 @@ func TestDylibToShellcode_Arm64Darwin(t *testing.T) {
 	runShellcodeCases(t, tmp, dylibPath, runnerPath, nil)
 }
 
-func TestDylibToShellcode_Amd64DarwinRosetta2(t *testing.T) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		t.Skip("rosetta2 test requires darwin/arm64 host")
+func TestDylibToShellcode_ObjectiveCDarwin(t *testing.T) {
+	if runtime.GOOS != "darwin" || (runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64") {
+		t.Skip("darwin/arm64 or darwin/amd64 only")
+	}
+	clangArch, zigTarget := "arm64", "aarch64-macos"
+	if runtime.GOARCH == "amd64" {
+		clangArch, zigTarget = "x86_64", "x86_64-macos"
+	}
+	tmp := t.TempDir()
+	dylibPath := filepath.Join(tmp, "objc.dylib")
+	cmd := clangCommand("-arch", clangArch, "-dynamiclib", "-fobjc-arc", "-framework", "Foundation",
+		"-o", dylibPath, "./testdata/objc/main.m")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build Objective-C dylib: %v\n%s", err, out)
+	}
+	runnerPath := filepath.Join(tmp, "runner")
+	buildRunner(t, tmp, runnerPath, zigTarget)
+	runShellcodeCases(t, tmp, dylibPath, runnerPath, nil)
+}
+
+func TestDylibToShellcode_Amd64Darwin(t *testing.T) {
+	if runtime.GOOS != "darwin" || (runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64") {
+		t.Skip("darwin/amd64 or darwin/arm64 host required")
 	}
 
-	archPath := requireRosetta2(t)
+	var runnerPrefix []string
+	if runtime.GOARCH == "arm64" {
+		runnerPrefix = []string{requireRosetta2(t), "-x86_64"}
+	}
 	tmp := t.TempDir()
 
 	bundlePath := filepath.Join(tmp, "test-amd64.bundle")
@@ -42,7 +65,7 @@ func TestDylibToShellcode_Amd64DarwinRosetta2(t *testing.T) {
 	runnerPath := filepath.Join(tmp, "runner-amd64")
 	buildRunner(t, tmp, runnerPath, "x86_64-macos")
 
-	runShellcodeCases(t, tmp, bundlePath, runnerPath, []string{archPath, "-x86_64"})
+	runShellcodeCases(t, tmp, bundlePath, runnerPath, runnerPrefix)
 }
 
 func buildDylib(t *testing.T, tmp, dylibPath, goarch string) {
@@ -107,12 +130,24 @@ __attribute__((visibility("default"))) void StartW(void) {
 	// We intentionally build a Mach-O bundle here because dyld's
 	// NSCreateObjectFileImageFromMemory path (used by the x86_64 loader to work
 	// under Rosetta) only accepts MH_BUNDLE payloads.
-	cmd := exec.Command("clang", "-target", "x86_64-apple-macos13", "-bundle", "-fPIC", "-o", bundlePath, src)
+	cmd := clangCommand("-target", "x86_64-apple-macos13", "-bundle", "-fPIC", "-o", bundlePath, src)
 	cmd.Env = os.Environ()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("build marker bundle: %v\n%s", err, out)
 	}
+}
+
+func clangCommand(args ...string) *exec.Cmd {
+	// Recent Apple Silicon command line tools contain an arm64-only libxcrun.
+	// A test binary running under Rosetta must launch the native compiler shim;
+	// the explicit -arch/-target arguments still select the payload architecture.
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
+		if exec.Command("/usr/bin/arch", "-arm64", "/usr/bin/true").Run() == nil {
+			return exec.Command("/usr/bin/arch", append([]string{"-arm64", "/usr/bin/clang"}, args...)...)
+		}
+	}
+	return exec.Command("clang", args...)
 }
 
 func requireRosetta2(t *testing.T) string {

@@ -3,6 +3,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/mman.h>
@@ -11,6 +12,22 @@
 #include <unistd.h>
 
 static void* g_shellcode_base = 0;
+
+static void print_backtrace(uintptr_t pc) {
+  Dl_info dli;
+  if (dladdr((void*)pc, &dli) != 0) {
+    const char* fname = dli.dli_fname ? dli.dli_fname : "?";
+    const char* sname = dli.dli_sname ? dli.dli_sname : "?";
+    uintptr_t saddr = (uintptr_t)dli.dli_saddr;
+    fprintf(stderr, "dladdr image=%s base=%p\n", fname, dli.dli_fbase);
+    fprintf(stderr, "dladdr sym=%s addr=%p+0x%lx\n", sname, (void*)saddr,
+            (unsigned long)(pc - saddr));
+  }
+  void* bt[64];
+  int bt_n = backtrace(bt, 64);
+  fprintf(stderr, "backtrace n=%d\n", bt_n);
+  backtrace_symbols_fd(bt, bt_n, STDERR_FILENO);
+}
 
 static void segv_handler(int sig, siginfo_t* info, void* uap) {
   (void)sig;
@@ -27,6 +44,7 @@ static void segv_handler(int sig, siginfo_t* info, void* uap) {
           info ? info->si_addr : 0);
   fprintf(stderr, "regs x8=%p x9=%p x10=%p x11=%p x12=%p\n", (void*)x8,
           (void*)x9, (void*)x10, (void*)x11, (void*)x12);
+  print_backtrace(pc);
   if (g_shellcode_base) {
     fprintf(stderr, "pc_offset=0x%lx\n",
             (unsigned long)(pc - (uintptr_t)g_shellcode_base));
@@ -45,20 +63,7 @@ static void segv_handler(int sig, siginfo_t* info, void* uap) {
   fprintf(stderr, "regs rax=%p rbx=%p rcx=%p rdx=%p rdi=%p rsi=%p\n",
           (void*)rax, (void*)rbx, (void*)rcx, (void*)rdx, (void*)rdi,
           (void*)rsi);
-  Dl_info dli;
-  if (dladdr((void*)rip, &dli) != 0) {
-    const char* fname = dli.dli_fname ? dli.dli_fname : "?";
-    const char* sname = dli.dli_sname ? dli.dli_sname : "?";
-    uintptr_t fbase = (uintptr_t)dli.dli_fbase;
-    uintptr_t saddr = (uintptr_t)dli.dli_saddr;
-    fprintf(stderr, "dladdr image=%s base=%p\n", fname, (void*)fbase);
-    fprintf(stderr, "dladdr sym=%s addr=%p+0x%lx\n", sname, (void*)saddr,
-            (unsigned long)(rip - saddr));
-  }
-  void* bt[64];
-  int bt_n = backtrace(bt, 64);
-  fprintf(stderr, "backtrace n=%d\n", bt_n);
-  backtrace_symbols_fd(bt, bt_n, STDERR_FILENO);
+  print_backtrace(rip);
   if (g_shellcode_base) {
     fprintf(stderr, "rip_offset=0x%lx\n",
             (unsigned long)(rip - (uintptr_t)g_shellcode_base));
@@ -85,8 +90,9 @@ static int read_all(int fd, unsigned char* buf, size_t n) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    fprintf(stderr, "usage: %s <shellcode.bin>\n", argv[0]);
+  int wait_for_harness = argc == 3 && strcmp(argv[2], "--wait") == 0;
+  if (argc != 2 && !wait_for_harness) {
+    fprintf(stderr, "usage: %s <shellcode.bin> [--wait]\n", argv[0]);
     return 2;
   }
 
@@ -156,6 +162,12 @@ int main(int argc, char** argv) {
   if (rc != 0) {
     fprintf(stderr, "shellcode rc=%d\n", rc);
     return 1;
+  }
+
+  // A shared-library entrypoint can return while its session goroutine runs.
+  // E2E tests keep the host alive until the harness has verified and stopped it.
+  while (wait_for_harness) {
+    pause();
   }
 
   return 0;

@@ -134,11 +134,25 @@ struct ArrayOfRegions
   uintptr_t _usedCount;
 };
 
+// Newer dyld versions pass std::span<const Loader::Region> by value instead
+// of a reference to dyld3::Array. A dynamic-extent span is pointer + count.
+struct SpanOfRegions
+{
+  const struct Region* elements;
+  size_t count;
+};
+
 struct ArrayOfLoaderPointers
 {
   void** _elements;
   uintptr_t _allocCount;
   uintptr_t _usedCount;
+};
+
+struct SpanOfLoaderPointers
+{
+  void** elements;
+  size_t count;
 };
 
 struct FileID
@@ -183,38 +197,6 @@ struct Loaded {
   size_t capacity;
 };
 
-struct PartialLoader {
-  const uint32_t magic;
-  const uint16_t isPrebuilt : 1,
-      dylibInDyldCache : 1,
-      hasObjC : 1,
-      mayHavePlusLoad : 1,
-      hasReadOnlyData : 1,
-      neverUnload : 1,
-      leaveMapped : 1,
-      padding2 : 8;
-  const void* mappedAddress;
-  uint64_t pathOffset : 16,
-      dependentsSet : 1,
-      fixUpsApplied : 1,
-      inited : 1,
-      hidden : 1,
-      altInstallName : 1,
-      lateLeaveMapped : 1,
-      overridesCache : 1,
-      allDepsAreNormal : 1,
-      overrideIndex : 15,
-      depCount : 16,
-      padding : 9;
-  uint64_t sliceOffset;
-  struct FileID fileIdent;
-  const void* overridePatches;
-  const void* overridePatchesCatalystMacTwin;
-  uint32_t exportsTrieRuntimeOffset;
-  uint32_t exportsTrieSize;
-  void* dependents[1];
-};
-
 struct DyldCacheDataConstLazyScopedWriter {
   void** _state;
   bool _wasMadeWritable;
@@ -235,10 +217,16 @@ typedef void (*WithVMLayout_ptr)(void* ma, void* diag, void (^callback)(const vo
 typedef void* (*JustInTimeLoaderMake2_ptr)(void* apis, void* ma, const char* path, const struct FileID* fileId,
                                           uint64_t sliceOffset, bool willNeverUnload, bool leaveMapped, bool overridesCache,
                                           uint16_t overridesDylibIndex, const void* layout);
+typedef void* (*JustInTimeLoaderMake3_ptr)(void* apis, const void* header, const char* path, const struct FileID* fileId,
+                                          uint64_t sliceOffset, bool willNeverUnload, bool leaveMapped, bool overridesCache,
+                                          uint16_t overridesDylibIndex);
 typedef void* (*AnalyzeSegmentsLayout_ptr)(void* ma, uintptr_t* vmSpace, bool* hasZeroFill);
 typedef void* (*WithRegions_ptr)(void* ma, void* callback);
+typedef void (*WithRegionsSpan_ptr)(const void* header, void (^callback)(struct SpanOfRegions regions));
 typedef void (*LoadDependents_ptr)(void* topLoader, void* diag, void* apis, const struct LoadOptions* lo);
 typedef void (*RunInitializers_ptr)(void* topLoader, void* apis);
+typedef void (*NotifyLoadSpan_ptr)(void* apis, const struct SpanOfLoaderPointers* loaders);
+typedef void (*NotifyLoadArray_ptr)(void* apis, const struct ArrayOfLoaderPointers* loaders);
 typedef void (*IncDlRefCount_ptr)(void* apis, void* topLoader);
 typedef void (*ApplyFixups_ptr)(void* ldr, void* diag, void* apis,
                                struct DyldCacheDataConstLazyScopedWriter* dcd, bool b, void* outPairs);
@@ -700,9 +688,8 @@ static void* syscall_mmap(void* addr, uint64_t length, int prot, int flags, int 
   return (void*)(uintptr_t)ret;
 }
 
-static int syscall_mprotect(void* addr, uint64_t length, int prot)
+static int syscall_vm_call(uint64_t syscall_number, void* addr, uint64_t length, int prot)
 {
-  uint64_t mprotect_num = 0x200004a; // #74
   uint64_t ret = (uint64_t)-1;
   unsigned int carry = 0;
 #ifdef __aarch64__
@@ -715,11 +702,11 @@ static int syscall_mprotect(void* addr, uint64_t length, int prot)
       "mov %0, x0;\n"
       "cset %w1, cs;\n"
       : "=r"(ret), "=r"(carry)
-      : "r"(mprotect_num), "r"(addr), "r"(length), "r"((uint64_t)prot)
+      : "r"(syscall_number), "r"(addr), "r"(length), "r"((uint64_t)prot)
       : "x16", "x0", "x1", "x2", "memory");
 #elif defined(__x86_64__)
   unsigned char cflag = 0;
-  ret = mprotect_num;
+  ret = syscall_number;
   __asm__ volatile(
       "syscall;\n"
       "setc %b0;\n"
@@ -737,6 +724,16 @@ static int syscall_mprotect(void* addr, uint64_t length, int prot)
     return -1;
   }
   return (int)ret;
+}
+
+static int syscall_mprotect(void* addr, uint64_t length, int prot)
+{
+  return syscall_vm_call(0x200004a, addr, length, prot); // #74
+}
+
+static int syscall_munmap(void* addr, uint64_t length)
+{
+  return syscall_vm_call(0x2000049, addr, length, 0); // #73 (two arguments)
 }
 
 static void* find_symbol(uint64_t base, const char* symbol, uint64_t offset)
@@ -1047,6 +1044,13 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
       (AnalyzeSegmentsLayout_ptr)find_symbol(dyld, "__ZNK5dyld39MachOFile21analyzeSegmentsLayoutERyRb", slide);
   WithRegions_ptr WithRegions_func = (WithRegions_ptr)find_symbol(
       dyld, "__ZN5dyld416JustInTimeLoader11withRegionsEPKN5dyld39MachOFileEU13block_pointerFvRKNS1_5ArrayINS_6Loader6RegionEEEE", slide);
+  // macOS 27 dyld uses UnsafeHeader directly, removing the withVMLayout step.
+  // Select a complete ABI pair by symbol availability, not the OS version.
+  JustInTimeLoaderMake3_ptr JustInTimeLoaderMake3_func = (JustInTimeLoaderMake3_ptr)find_symbol(
+      dyld, "__ZN5dyld416JustInTimeLoader4makeERNS_12RuntimeStateEPKN6mach_o12UnsafeHeaderEPKcRKNS_6FileIDEybbbt", slide);
+  WithRegionsSpan_ptr WithRegionsSpan_func = (WithRegionsSpan_ptr)find_symbol(
+      dyld, "__ZN5dyld416JustInTimeLoader11withRegionsEPKN6mach_o12UnsafeHeaderEU13block_pointerFvNSt3__14spanIKNS_6Loader6RegionELm18446744073709551615EEEE", slide);
+  bool useUnsafeHeader = JustInTimeLoaderMake3_func && WithRegionsSpan_func;
   LoadDependents_ptr LoadDependents_func =
       (LoadDependents_ptr)find_symbol(dyld, "__ZN5dyld46Loader14loadDependentsER11DiagnosticsRNS_12RuntimeStateERKNS0_11LoadOptionsE", slide);
   ApplyFixups_ptr ApplyFixups_func = (ApplyFixups_ptr)find_symbol(
@@ -1055,14 +1059,19 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
       (IncDlRefCount_ptr)find_symbol(dyld, "__ZN5dyld412RuntimeState13incDlRefCountEPKNS_6LoaderE", slide);
   RunInitializers_ptr RunInitializers_func =
       (RunInitializers_ptr)find_symbol(dyld, "__ZNK5dyld46Loader38runInitializersBottomUpPlusUpwardLinksERNS_12RuntimeStateE", slide);
+  NotifyLoadSpan_ptr NotifyLoadSpan_func = (NotifyLoadSpan_ptr)find_symbol(
+      dyld, "__ZN5dyld412RuntimeState10notifyLoadERKNSt3__14spanIPKNS_6LoaderELm18446744073709551615EEE", slide);
+  NotifyLoadArray_ptr NotifyLoadArray_func = (NotifyLoadArray_ptr)find_symbol(
+      dyld, "__ZN5dyld412RuntimeState10notifyLoadERKN5dyld35ArrayIPKNS_6LoaderEEE", slide);
 
   DiagnosticsCtor_ptr DiagnosticsCtor_func = (DiagnosticsCtor_ptr)find_symbol(dyld, "__ZN11DiagnosticsC1Ev", slide);
   DiagnosticsClearError_ptr DiagnosticsClearError_func = (DiagnosticsClearError_ptr)find_symbol(dyld, "__ZN11Diagnostics10clearErrorEv", slide);
   DiagnosticsHasError_ptr DiagnosticsHasError_func = (DiagnosticsHasError_ptr)find_symbol(dyld, "__ZNK11Diagnostics8hasErrorEv", slide);
 
-  if (!JustInTimeLoaderMake2_func || !WithVMLayout_func || !AnalyzeSegmentsLayout_func || !WithRegions_func || !LoadDependents_func ||
+  if ((!useUnsafeHeader && (!JustInTimeLoaderMake2_func || !WithVMLayout_func || !WithRegions_func)) ||
+      !AnalyzeSegmentsLayout_func || !LoadDependents_func ||
       !ApplyFixups_func || !IncDlRefCount_func || !RunInitializers_func || !DiagnosticsCtor_func || !DiagnosticsClearError_func ||
-      !DiagnosticsHasError_func) {
+      !DiagnosticsHasError_func || (!NotifyLoadSpan_func && !NotifyLoadArray_func)) {
     return 4;
   }
 
@@ -1104,11 +1113,10 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   uintptr_t loadAddress = (uintptr_t)loadAddressP;
 
   // Map segments into the reserved space.
-  WithRegions_func((void*)buffer, ^(struct ArrayOfRegions* rptr) {
+  void (^mapRegions)(const struct Region*, size_t) = ^(const struct Region* regions, size_t count) {
     uint32_t segIndex = 0;
-    uint64_t sliceOffset = 0;
-    for (int i = 0; i < (int)rptr->_usedCount; i++) {
-      const struct Region region = rptr->_elements[i];
+    for (size_t i = 0; i < count; i++) {
+      const struct Region region = regions[i];
       if (region.isZeroFill || (region.fileSize == 0)) {
         continue;
       }
@@ -1120,11 +1128,26 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
         continue;
       }
       void* segAddress = (void*)(loadAddress + region.vmOffset);
-      memcpy2(segAddress, (const void*)(buffer + sliceOffset + region.fileOffset), (size_t)region.fileSize);
+      // dyld rounds the last read-only __LINKEDIT region up to its VM size.
+      // The source file can end earlier; mmap has already zero-filled the tail.
+      uint64_t available = region.fileOffset < bufferLen ? bufferLen - region.fileOffset : 0;
+      size_t copySize = region.fileSize < available ? region.fileSize : available;
+      if (copySize != 0) {
+        memcpy2(segAddress, (const void*)(buffer + region.fileOffset), copySize);
+      }
       syscall_mprotect(segAddress, region.fileSize, perms);
       ++segIndex;
     }
-  });
+  };
+  if (useUnsafeHeader) {
+    WithRegionsSpan_func((void*)buffer, ^(struct SpanOfRegions regions) {
+      mapRegions(regions.elements, regions.count);
+    });
+  } else {
+    WithRegions_func((void*)buffer, ^(struct ArrayOfRegions* regions) {
+      mapRegions(regions->_elements, regions->_usedCount);
+    });
+  }
 
   // Scratch space for dyld4 structs (avoid __block). Keep this large enough to
   // host a real dyld Diagnostics object.
@@ -1161,6 +1184,8 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   int* rcSlot = (int*)cursor;
   cursor += 8;
   *rcSlot = 0;
+  struct ArrayOfLoaderPointers* pendingLoads = (struct ArrayOfLoaderPointers*)cursor;
+  cursor += sizeof(*pendingLoads);
 
 	  void (^doLoad)(void) = ^(){
 	    struct Loaded* loaded = (struct Loaded*)((char*)apis + 32);
@@ -1168,9 +1193,13 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 
 	    DiagnosticsClearError_func(diag);
 	    *rtopLoader = 0;
-	    WithVMLayout_func((void*)loadAddress, diag, ^(const void* layout) {
-	      *rtopLoader = (uint64_t)JustInTimeLoaderMake2_func(apis, (void*)loadAddress, "A", fileid, 0, false, true, false, 0, layout);
-	    });
+	    if (useUnsafeHeader) {
+	      *rtopLoader = (uint64_t)JustInTimeLoaderMake3_func(apis, (void*)loadAddress, "A", fileid, 0, false, true, false, 0);
+	    } else {
+	      WithVMLayout_func((void*)loadAddress, diag, ^(const void* layout) {
+	        *rtopLoader = (uint64_t)JustInTimeLoaderMake2_func(apis, (void*)loadAddress, "A", fileid, 0, false, true, false, 0, layout);
+	      });
+	    }
 	    if (DiagnosticsHasError_func(diag)) {
 	      *rcSlot = 8;
 	      return;
@@ -1180,7 +1209,7 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 	      *rcSlot = 8;
 	      return;
 	    }
-	    ((struct PartialLoader*)topLoader)->lateLeaveMapped = 1;
+	    // Both constructors receive leaveMapped=true; no private field write is needed.
 
     loadChainMain->previous = 0;
     loadChainMain->image = *(void**)((char*)apis + 24);
@@ -1221,7 +1250,19 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 	    }
 
 	    IncDlRefCount_func(apis, topLoader);
-	    RunInitializers_func(topLoader, apis);
+	    if (newLoadersCount != 0) {
+	      // Image callbacks may load more libraries and reallocate state.loaded.
+	      // Keep an independent snapshot in a mapping, not on the protected stack.
+	      size_t bytes = newLoadersCount * sizeof(void*);
+	      void* snapshot = syscall_mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	      if (snapshot == (void*)-1 || snapshot == 0) {
+	        *rcSlot = 7;
+	        return;
+	      }
+	      pendingLoads->_elements = memcpy2(snapshot, newLoaders, bytes);
+	      pendingLoads->_allocCount = newLoadersCount;
+	      pendingLoads->_usedCount = newLoadersCount;
+	    }
 	    *rtopLoader = (uint64_t)topLoader;
 	  };
 
@@ -1255,6 +1296,20 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   if (!topLoader) {
     return 8;
   }
+
+  // Match dyld's lifecycle: register images (including Objective-C classes)
+  // before running initializers. Both can re-enter dlopen, so call them after
+  // leaving the protected stack and writable-state callback above.
+  if (pendingLoads->_usedCount != 0) {
+    if (NotifyLoadSpan_func) {
+      struct SpanOfLoaderPointers loaders = { pendingLoads->_elements, pendingLoads->_usedCount };
+      NotifyLoadSpan_func(apis, &loaders);
+    } else {
+      NotifyLoadArray_func(apis, pendingLoads);
+    }
+    (void)syscall_munmap(pendingLoads->_elements, pendingLoads->_usedCount * sizeof(void*));
+  }
+  RunInitializers_func(topLoader, apis);
 
   // Resolve the entry symbol directly from the loaded image. This avoids
   // dyld-private handle conversion APIs that vary across versions/architectures.
