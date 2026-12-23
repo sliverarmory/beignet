@@ -24,11 +24,29 @@ run `make generate`. This regenerates both architectures. `make test` and
 Zig setup action. `go generate ./internal/stager` remains available when managing
 the compiler yourself.
 
+### Dylib end-to-end tests
+
+The [macOS Dylib E2E workflow](.github/workflows/dylib-e2e.yml) runs independently
+of Sliver on pushes to `main` and pull requests targeting `main`. It regenerates
+both loaders and runs the existing shellcode execution tests natively on macOS
+26/27 arm64 and macOS 15 amd64, with raw and aPLib-compressed payloads. These
+tests use the Go dylib in `testdata/dylib` on arm64, the C marker bundle on amd64,
+and the Foundation dylib in `testdata/objc` on both architectures. Each case must
+execute successfully and write the expected marker file. CI uploads the test log
+for each runner.
+
+Run the existing dylib execution tests locally on macOS:
+
+```sh
+make generate
+GOCACHE="$PWD/.go-cache" go test -count=1 -v -run '^TestDylibToShellcode_' .
+```
+
 ### Sliver end-to-end tests
 
 The separate [macOS Sliver E2E workflow](.github/workflows/sliver-e2e.yml) runs on
-pull requests and pushes to `main`. Native macOS 26/27 arm64 and macOS 15 amd64
-jobs each test uncompressed and aPLib-compressed shellcode, for six execution
+pull requests targeting `main` and pushes to `main`. Native macOS 26/27 arm64 and
+macOS 15 amd64 jobs each test uncompressed and aPLib-compressed shellcode, for six execution
 cases. The macOS 27 job uses GitHub's [`xcode-27` image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). Every
 case generates a Sliver dylib, converts it with the Beignet CLI built from this
 checkout, executes it, waits for the matching mTLS session (including PID,

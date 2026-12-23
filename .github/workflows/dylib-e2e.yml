@@ -1,0 +1,75 @@
+name: macOS Dylib E2E
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dylib-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dylib:
+    name: Dylib execution (${{ matrix.runner }}, ${{ matrix.arch }}, raw + aPLib)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+            test_arch: Arm64
+          # GitHub's macOS 27 arm64 image is named for its Xcode version.
+          - runner: xcode-27
+            arch: arm64
+            test_arch: Arm64
+          - runner: macos-15-intel
+            arch: amd64
+            test_arch: Amd64
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOCACHE: ${{ github.workspace }}/.go-cache
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+
+      - name: Set up Zig
+        uses: ./.github/actions/setup-zig
+
+      - name: Regenerate both embedded loaders
+        run: make generate
+
+      - name: Execute native dylib fixtures with both compression modes
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          TEST_ARCH: ${{ matrix.test_arch }}
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = "darwin/${TARGET_ARCH}"
+          mkdir -p .e2e/dylib
+          go test -count=1 -v -timeout 10m \
+            -run "^TestDylibToShellcode_(${TEST_ARCH}|ObjectiveC)Darwin$" . \
+            2>&1 | tee .e2e/dylib/test.log
+
+      - name: Upload dylib E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dylib-e2e-${{ matrix.runner }}-${{ matrix.arch }}
+          path: .e2e/dylib/test.log
+          if-no-files-found: warn
+          retention-days: 7
