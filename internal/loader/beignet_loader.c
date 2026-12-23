@@ -251,6 +251,7 @@ typedef void* (*NSAddressOfSymbol_ptr)(void* symbol);
 typedef bool (*NSDestroyObjectFileImage_ptr)(void* ofi);
 
 static void* syscall_mmap(void* addr, uint64_t length, int prot, int flags, int fd, uint64_t offset);
+static int syscall_mprotect(void* addr, uint64_t length, int prot);
 
 static int string_compare(const char* s1, const char* s2)
 {
@@ -269,6 +270,37 @@ static void* memcpy2(void* dest, const void* src, size_t len)
     *d++ = *s++;
   }
   return dest;
+}
+
+static void wipe_memory(void* dest, uint64_t len)
+{
+  volatile char* d = (volatile char*)dest;
+  while (len--) {
+    *d++ = 0;
+  }
+}
+
+// The staged payload lives in the caller's shellcode mapping, which is usually
+// mapped read-only+exec. Make only the pages holding the payload writable,
+// zero them, then restore the original protection. Page-granular so pages
+// shared with already-executed code are never touched beyond mprotect.
+static void wipe_staged_buffer(uint64_t base, uint64_t len)
+{
+  if (len == 0) {
+    return;
+  }
+  uint64_t end = base + len;
+  uint64_t pageStart = base & ~(uint64_t)0xfff;
+  uint64_t pageEnd = (end + 0xfff) & ~(uint64_t)0xfff;
+  if (pageEnd <= pageStart) {
+    return;
+  }
+  uint64_t pageLen = pageEnd - pageStart;
+  if (syscall_mprotect((void*)pageStart, pageLen, PROT_READ | PROT_WRITE) != 0) {
+    return;
+  }
+  wipe_memory((void*)base, end - base);
+  (void)syscall_mprotect((void*)pageStart, pageLen, PROT_READ | PROT_EXEC);
 }
 
 static bool prepare_ns_memory_image(const void* src, uint64_t srcLen, void** outImage, uint64_t* outLen)
@@ -947,6 +979,8 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 
   uint64_t buffer = (uint64_t)buffer_ro;
   uint64_t bufferLen = buffer_size;
+  void* depackedMapping = 0;
+  uint64_t depackedLen = 0;
 
   // If the staged buffer is aPLib safe-packed ("AP32"), depack it before
   // handing it to dyld.
@@ -979,6 +1013,10 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 
       buffer = (uint64_t)(uintptr_t)depacked;
       bufferLen = origSize;
+      depackedMapping = depacked;
+      depackedLen = origSize;
+      // The packed bytes are no longer needed once the image is depacked.
+      wipe_staged_buffer((uint64_t)buffer_ro, buffer_size);
     }
   }
 
@@ -1030,6 +1068,14 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   }
 
   void (*ns_entry_func)(void) = (void (*)(void))ns_addr_entry;
+  // The object file image keeps its own copy of the module bytes, so the
+  // staging buffers are no longer needed once the entry point is resolved.
+  (void)syscall_munmap(nsImage, (uint64_t)nsImageLen);
+  if (depackedMapping) {
+    (void)syscall_munmap(depackedMapping, depackedLen);
+  } else {
+    wipe_staged_buffer((uint64_t)buffer_ro, buffer_size);
+  }
   ns_entry_func();
   (void)NSDestroyObjectFileImage_func(ofi);
   return 0;
@@ -1074,6 +1120,10 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
       !DiagnosticsHasError_func || (!NotifyLoadSpan_func && !NotifyLoadArray_func)) {
     return 4;
   }
+
+#if !defined(__x86_64__)
+  (void)useUnsafeHeader;
+#endif
 
 #if defined(__aarch64__)
   // Optional helpers for working with dyld's internal write-protected allocator/state.
@@ -1289,11 +1339,13 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 #endif
 
   if (*rcSlot != 0) {
+    (void)syscall_munmap(structspaceP, 0x4000);
     return *rcSlot;
   }
 
   void* topLoader = (void*)(uintptr_t)(*rtopLoader);
   if (!topLoader) {
+    (void)syscall_munmap(structspaceP, 0x4000);
     return 8;
   }
 
@@ -1338,6 +1390,15 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   if (!addr_entry) {
     return 12;
   }
+
+  // All segments have been copied into the mapped image and fixups applied,
+  // so the staged module bytes and the scratch page are no longer needed.
+  if (depackedMapping) {
+    (void)syscall_munmap(depackedMapping, depackedLen);
+  } else {
+    wipe_staged_buffer((uint64_t)buffer_ro, buffer_size);
+  }
+  (void)syscall_munmap(structspaceP, 0x4000);
 
   void (*entry_func)(void) = (void (*)(void))addr_entry;
   entry_func();
