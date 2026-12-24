@@ -1087,33 +1087,24 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
     struct mach_header_64* smh = (struct mach_header_64*)nsImage;
     struct load_command* slc = (struct load_command*)((char*)nsImage + sizeof(struct mach_header_64));
     struct symtab_command* ssymtab = 0;
-    struct segment_command_64* slinkedit = 0;
-    struct segment_command_64* stext = 0;
     for (uint32_t i = 0; i < smh->ncmds; i++) {
       if (slc->cmd == LC_SYMTAB) {
         ssymtab = (struct symtab_command*)slc;
-      } else if (slc->cmd == LC_SEGMENT_64) {
-        struct segment_command_64* seg = (struct segment_command_64*)slc;
-        if (fnv1a64_fixed16(seg->segname) == 0x93dd45ca2f420af3ULL /* "__LINKEDIT" */) {
-          slinkedit = seg;
-        } else if (fnv1a64_fixed16(seg->segname) == 0xd30aad1d86838784ULL /* "__TEXT" */) {
-          stext = seg;
-        }
+        break;
       }
       slc = (struct load_command*)((char*)slc + slc->cmdsize);
     }
-    if (ssymtab && slinkedit && stext) {
-      unsigned long fileSlide = slinkedit->vmaddr - stext->vmaddr - slinkedit->fileoff;
-      // The copy is a flat file image; symoff/stroff are file-relative. Reject
-      // tables that would read outside the buffer.
+    if (ssymtab) {
+      // The copy is a flat file image, so symoff/stroff are direct file offsets.
+      // Reject tables that would read outside the buffer.
       uint64_t symBytes = (uint64_t)ssymtab->nsyms * sizeof(struct nlist_64);
-      if ((uint64_t)fileSlide + ssymtab->symoff + symBytes > (uint64_t)nsImageLen ||
-          (uint64_t)fileSlide + ssymtab->stroff > (uint64_t)nsImageLen) {
+      if (ssymtab->symoff > (uint64_t)nsImageLen || symBytes > (uint64_t)nsImageLen - ssymtab->symoff ||
+          ssymtab->stroff >= (uint64_t)nsImageLen) {
         (void)NSDestroyObjectFileImage_func(ofi);
         return 12;
       }
-      char* sstrtab = (char*)((char*)nsImage + fileSlide + ssymtab->stroff);
-      struct nlist_64* snl = (struct nlist_64*)((char*)nsImage + fileSlide + ssymtab->symoff);
+      char* sstrtab = (char*)((char*)nsImage + ssymtab->stroff);
+      struct nlist_64* snl = (struct nlist_64*)((char*)nsImage + ssymtab->symoff);
       for (uint32_t i = 0; i < ssymtab->nsyms; i++) {
         if ((snl[i].n_type & N_EXT) && snl[i].n_value != 0) {
           uint64_t nameOff = (uint64_t)(uintptr_t)(sstrtab + snl[i].n_un.n_strx) - (uint64_t)(uintptr_t)nsImage;
