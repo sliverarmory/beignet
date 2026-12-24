@@ -68,6 +68,43 @@ func TestDylibToShellcode_Amd64Darwin(t *testing.T) {
 	runShellcodeCases(t, tmp, bundlePath, runnerPath, runnerPrefix)
 }
 
+func TestDylibToShellcode_ObjectiveCSkipRegistration(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("darwin/arm64 only")
+	}
+	tmp := t.TempDir()
+	dylibPath := filepath.Join(tmp, "objc.dylib")
+	cmd := clangCommand("-arch", "arm64", "-dynamiclib", "-fobjc-arc", "-framework", "Foundation",
+		"-o", dylibPath, "./testdata/objc/main.m")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build Objective-C dylib: %v\n%s", err, out)
+	}
+	runnerPath := filepath.Join(tmp, "runner")
+	buildRunner(t, tmp, runnerPath, "aarch64-macos")
+	sc, err := beignet.DylibFileToShellcode(dylibPath, beignet.Options{EntrySymbol: "_StartW", SkipDyldRegistration: true})
+	if err != nil {
+		t.Fatalf("DylibFileToShellcode: %v", err)
+	}
+	scPath := filepath.Join(tmp, "sc.bin")
+	if err := os.WriteFile(scPath, sc, 0o600); err != nil {
+		t.Fatalf("write shellcode: %v", err)
+	}
+	_ = os.Remove(markerPath)
+	out, err := exec.Command(runnerPath, scPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("runner failed: %v\n%s", err, out)
+	}
+	got, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("marker not written: %v", err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(got), []byte("ok")) {
+		t.Fatalf("unexpected marker contents: %q", got)
+	}
+	// The module carries Objective-C content, so the loader must fall back to
+	// normal dyld registration even with SkipDyldRegistration set.
+}
+
 func buildDylib(t *testing.T, tmp, dylibPath, goarch string) {
 	t.Helper()
 	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", dylibPath, "./testdata/dylib")

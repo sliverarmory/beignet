@@ -41,7 +41,9 @@ mkdir -p "${results}"
 results="$(cd "${results}" && pwd)"
 rm -f "${results}/test.log" "${results}/server.log" "${results}/provenance.txt" \
   "${results}/runner-raw.log" "${results}/runner-aplib.log" \
-  "${results}/compiler-raw.log" "${results}/compiler-aplib.log"
+  "${results}/runner-skipreg-raw.log" "${results}/runner-skipreg-aplib.log" \
+  "${results}/compiler-raw.log" "${results}/compiler-aplib.log" \
+  "${results}/compiler-skipreg-raw.log" "${results}/compiler-skipreg-aplib.log"
 mkdir -p "${work}/sliver"
 if [[ $# -gt 0 ]]; then
   git -C "$1" archive "${revision}" | tar -x -C "${work}/sliver"
@@ -103,8 +105,14 @@ fi
   shasum -a 256 "${work}/beignet" "${work}/sliver-server" "${work}/runner"
 } > "${results}/provenance.txt"
 
+# The skip-registration case only applies to the arm64 dyld4 loading path.
+beignet_tests='^TestBeignetMTLSE2E$'
+if [[ "${target_arch}" == arm64 ]]; then
+  beignet_tests='^TestBeignetMTLSE2E$|^TestBeignetMTLSSkipRegistrationE2E$'
+fi
+
 "${work}/beignet-e2e" \
-  -test.v -test.run '^TestBeignetMTLSE2E$' -test.timeout 40m \
+  -test.v -test.run "${beignet_tests}" -test.timeout 40m \
   -repo "${sliver}" -server "${work}/sliver-server" \
   -server-arch "${server_arch}" -target-os darwin -target-arch "${target_arch}" \
   -results "${results}" -transports mtls -implant-modes session \

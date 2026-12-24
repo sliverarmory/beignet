@@ -60,7 +60,50 @@ func TestBeignetMTLSE2E(t *testing.T) {
 	}
 }
 
+// TestBeignetMTLSSkipRegistrationE2E exercises the SkipDyldRegistration
+// loading mode: the module is loaded and initialized without being added to
+// dyld's registered image list. arm64 only; the amd64 NS* path registers
+// its module through the legacy dyld API regardless.
+func TestBeignetMTLSSkipRegistrationE2E(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Fatal("Beignet skip-registration E2E requires a darwin/arm64 test executable")
+	}
+	cli := beignetExecutable(t, "-beignet", *beignetCLI)
+	runner := beignetExecutable(t, "-beignet-runner", *beignetRunner)
+	cases := []string{"raw", "aplib"}
+	switch *beignetCompression {
+	case "all":
+	case "raw", "aplib":
+		cases = []string{*beignetCompression}
+	default:
+		t.Fatalf("invalid -beignet-compression %q", *beignetCompression)
+	}
+	opts := testOptions
+	opts.transportCSV = "mtls"
+	opts.modeCSV = "session"
+	s, err := newSuite(t, opts, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		beignetSaveLog(t, s.serverLog, filepath.Join(s.opts.resultsDir, "server.log"))
+		s.close()
+	}()
+	if err := s.startListeners(); err != nil {
+		t.Fatal(err)
+	}
+	for _, compression := range cases {
+		t.Run(compression, func(t *testing.T) {
+			s.runBeignetCaseOpts(t, cli, runner, compression, true)
+		})
+	}
+}
+
 func (s *suite) runBeignetCase(t *testing.T, cli, runner, compression string) {
+	s.runBeignetCaseOpts(t, cli, runner, compression, false)
+}
+
+func (s *suite) runBeignetCaseOpts(t *testing.T, cli, runner, compression string, skipDyldRegistration bool) {
 	listener := s.listeners["mtls"]
 	config, err := s.shellcodeImplantConfig(listener, "session", "none")
 	if err != nil {
@@ -77,7 +120,11 @@ func (s *suite) runBeignetCase(t *testing.T, cli, runner, compression string) {
 	generateCancel()
 	if err != nil {
 		diagnostics := beignetCompilerErrors(s.serverRoot)
-		if writeErr := os.WriteFile(filepath.Join(s.opts.resultsDir, "compiler-"+compression+".log"), []byte(diagnostics), 0o600); writeErr != nil {
+		compilerLogName := "compiler-" + compression + ".log"
+		if skipDyldRegistration {
+			compilerLogName = "compiler-skipreg-" + compression + ".log"
+		}
+		if writeErr := os.WriteFile(filepath.Join(s.opts.resultsDir, compilerLogName), []byte(diagnostics), 0o600); writeErr != nil {
 			t.Errorf("save compiler diagnostics: %v", writeErr)
 		}
 		t.Fatalf("generate Sliver dylib: %v\n%s", err, diagnostics)
@@ -89,6 +136,9 @@ func (s *suite) runBeignetCase(t *testing.T, cli, runner, compression string) {
 		t.Fatalf("Generate returned %q, want a dylib", generated.File.Name)
 	}
 	caseDir := filepath.Join(s.workDir, "beignet-"+compression)
+	if skipDyldRegistration {
+		caseDir = filepath.Join(s.workDir, "beignet-skipreg-"+compression)
+	}
 	homeDir, tempDir := filepath.Join(caseDir, "home"), filepath.Join(caseDir, "tmp")
 	for _, dir := range []string{homeDir, tempDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -103,6 +153,9 @@ func (s *suite) runBeignetCase(t *testing.T, cli, runner, compression string) {
 	if compression == "aplib" {
 		args = append(args, "--compress")
 	}
+	if skipDyldRegistration {
+		args = append(args, "--skip-dyld-registration")
+	}
 	args = append(args, dylibPath)
 	convertCtx, convertCancel := context.WithTimeout(s.ctx, 5*time.Minute)
 	output, err := runCommand(convertCtx, caseDir, os.Environ(), cli, args...)
@@ -114,7 +167,11 @@ func (s *suite) runBeignetCase(t *testing.T, cli, runner, compression string) {
 		t.Fatalf("Beignet did not write nonempty shellcode: %v", err)
 	}
 	runnerLog := filepath.Join(caseDir, "runner.log")
-	defer beignetSaveLog(t, runnerLog, filepath.Join(s.opts.resultsDir, "runner-"+compression+".log"))
+	runnerLogName := "runner-" + compression + ".log"
+	if skipDyldRegistration {
+		runnerLogName = "runner-skipreg-" + compression + ".log"
+	}
+	defer beignetSaveLog(t, runnerLog, filepath.Join(s.opts.resultsDir, runnerLogName))
 	env := sanitizedImplantEnv(os.Environ(), homeDir, tempDir, name)
 	cursor := s.hub.cursor()
 	process, err := startProcess(runner, []string{payloadPath, "--wait"}, caseDir, env, runnerLog)
@@ -156,7 +213,7 @@ func (s *suite) runBeignetCase(t *testing.T, cli, runner, compression string) {
 	if response := ping.Response; response != nil && (response.Err != "" || response.Async) {
 		t.Fatalf("Ping returned an unsuccessful or asynchronous response: %v", response)
 	}
-	t.Logf("PASS darwin/%s compression=%s: mTLS session %s (PID %d), Ping nonce %d matched", s.opts.targetArch, compression, target.session.ID, target.session.PID, nonce)
+	t.Logf("PASS darwin/%s compression=%s skipDyldRegistration=%t: mTLS session %s (PID %d), Ping nonce %d matched", s.opts.targetArch, compression, skipDyldRegistration, target.session.ID, target.session.PID, nonce)
 }
 
 // Sliver sends compiler failures to its JSON log, rather than daemon stderr.

@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   mtls:
-    name: mTLS session and ping (${{ matrix.runner }}, ${{ matrix.arch }}, raw + aPLib)
+    name: mTLS session and ping (${{ matrix.runner }}, ${{ matrix.arch }}, raw + aPLib + skip-registration)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
