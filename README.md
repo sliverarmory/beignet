@@ -54,7 +54,8 @@ GOCACHE="$PWD/.go-cache" go test -count=1 -v -run '^TestDylibToShellcode_' .
 The separate [macOS Sliver E2E workflow](.github/workflows/sliver-e2e.yml) runs on
 pull requests targeting `main` and pushes to `main`. Native macOS 26/27 arm64 and
 macOS 15 amd64 jobs each test uncompressed and aPLib-compressed shellcode, for six execution
-cases. The macOS 27 job uses GitHub's [`xcode-27` image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). Every
+cases. The arm64 jobs additionally exercise the `--skip-dyld-registration` loading
+mode in both compression modes (four more cases). The macOS 27 job uses GitHub's [`xcode-27` image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). Every
 case generates a Sliver dylib, converts it with the Beignet CLI built from this
 checkout, executes it, waits for the matching mTLS session (including PID,
 architecture, and transport), and checks an exact `ping` nonce round trip.
