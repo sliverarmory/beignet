@@ -8,7 +8,7 @@ import (
 	keystone "github.com/moloch--/go-keystone"
 )
 
-const amd64BootstrapLen = 74
+const amd64BootstrapLen = 78
 
 var (
 	amd64KeystoneOnce sync.Once
@@ -43,8 +43,10 @@ func assembleAMD64(src string) ([]byte, error) {
 // - sets rsi = payloadSize
 // - sets rdx = entry symbol hash (FNV-1a 64)
 // - sets rcx = loader flags
-// - calls base + loaderEntryOffsetAbs (then returns to the caller)
-func buildAMD64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs uint64, entrySymbol []byte, flags uint64) ([]byte, error) {
+// - sets r8 = base
+// - sets r9 = staging size
+// - jumps to base + loaderEntryOffsetAbs (then returns to the caller)
+func buildAMD64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs uint64, entrySymbol []byte, flags, stagingSize uint64) ([]byte, error) {
 	var sb strings.Builder
 	sb.Grow(256)
 	sb.WriteString(".code64\n")
@@ -68,12 +70,11 @@ func buildAMD64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffse
 	// rax = base + loaderEntryOffsetAbs
 	fmt.Fprintf(&sb, "movabs rax, 0x%X\n", loaderEntryOffsetAbs)
 	sb.WriteString("add rax, r9\n")
-	// A normal C call enters the bootstrap with rsp % 16 == 8. Align the
-	// stack before calling the loader, then restore our caller's return slot.
-	sb.WriteString("sub rsp, 8\n")
-	sb.WriteString("call rax\n")
-	sb.WriteString("add rsp, 8\n")
-	sb.WriteString("ret\n")
+	sb.WriteString("mov r8, r9\n")
+	fmt.Fprintf(&sb, "movabs r9, 0x%X\n", stagingSize)
+	// A normal C call enters the bootstrap with rsp % 16 == 8. Tail-jump so
+	// the loader and cleanup trampoline return directly to the original caller.
+	sb.WriteString("jmp rax\n")
 
 	b, err := assembleAMD64(sb.String())
 	if err != nil {

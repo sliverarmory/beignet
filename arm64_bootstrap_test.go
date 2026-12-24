@@ -27,11 +27,11 @@ func TestBuildArm64Bootstrap_StrictCompatibility(t *testing.T) {
 	}
 
 	for i, tc := range cases {
-		got, err := buildArm64Bootstrap(tc[0], tc[1], tc[2], tc[3], nil, tc[5])
+		got, err := buildArm64Bootstrap(tc[0], tc[1], tc[2], tc[3], nil, tc[5], tc[4])
 		if err != nil {
 			t.Fatalf("case %d: buildArm64Bootstrap error: %v", i, err)
 		}
-		want := buildArm64BootstrapHardcoded(tc[0], tc[1], tc[2], tc[3], tc[5])
+		want := buildArm64BootstrapHardcoded(tc[0], tc[1], tc[2], tc[3], tc[5], tc[4])
 
 		if len(got) != arm64BootstrapLen {
 			t.Fatalf("case %d: bootstrap length got=%d want=%d", i, len(got), arm64BootstrapLen)
@@ -42,7 +42,7 @@ func TestBuildArm64Bootstrap_StrictCompatibility(t *testing.T) {
 	}
 }
 
-func buildArm64BootstrapHardcoded(payloadOffset, payloadSize, entryHash, loaderEntryAbs, flags uint64) []byte {
+func buildArm64BootstrapHardcoded(payloadOffset, payloadSize, entryHash, loaderEntryAbs, flags, stagingSize uint64) []byte {
 	var out []byte
 
 	// adr x9, #0
@@ -60,6 +60,11 @@ func buildArm64BootstrapHardcoded(payloadOffset, payloadSize, entryHash, loaderE
 
 	// x3 = loader flags
 	out = appendMovImm64XHardcoded(out, 3, flags)
+
+	// x4 = base
+	out = appendU32LEHardcoded(out, encORRRegXHardcoded(4, 31, 9))
+	// x5 = staging size
+	out = appendMovImm64XHardcoded(out, 5, stagingSize)
 
 	// x16 = base + loaderEntryOffsetAbs
 	out = appendMovImm64XHardcoded(out, 16, loaderEntryAbs)
@@ -110,8 +115,12 @@ func encADDRegXHardcoded(rd, rn, rm uint8) uint32 {
 	return 0x8B000000 | (uint32(rm) << 16) | (uint32(rn) << 5) | uint32(rd)
 }
 
+// ORR Xd, Xn, Xm (shifted register), shift=LSL #0
+func encORRRegXHardcoded(rd, rn, rm uint8) uint32 {
+	return 0xAA000000 | (uint32(rm) << 16) | (uint32(rn) << 5) | uint32(rd)
+}
+
 // BR Xn
 func encBRHardcoded(rn uint8) uint32 {
 	return 0xD61F0000 | (uint32(rn) << 5)
 }
-

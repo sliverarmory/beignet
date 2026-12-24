@@ -174,7 +174,7 @@ func (s *suite) runBeignetCaseOpts(t *testing.T, cli, runner, compression string
 	defer beignetSaveLog(t, runnerLog, filepath.Join(s.opts.resultsDir, runnerLogName))
 	env := sanitizedImplantEnv(os.Environ(), homeDir, tempDir, name)
 	cursor := s.hub.cursor()
-	process, err := startProcess(runner, []string{payloadPath, "--wait"}, caseDir, env, runnerLog)
+	process, err := startProcess(runner, []string{payloadPath, "--wait", "--expect-unmapped"}, caseDir, env, runnerLog)
 	if err != nil {
 		t.Fatalf("start shellcode runner: %v", err)
 	}
