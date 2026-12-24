@@ -27,7 +27,7 @@ func TestBuildAMD64Bootstrap_StackAlignment(t *testing.T) {
 		t.Fatalf("assemble stack alignment probe: %v", err)
 	}
 	const probeOffset = 0x100
-	bootstrap, err := buildAMD64Bootstrap(0, 0, 0, probeOffset)
+	bootstrap, err := buildAMD64Bootstrap(0, 0, 0, probeOffset, nil, 0)
 	if err != nil {
 		t.Fatalf("build bootstrap: %v", err)
 	}

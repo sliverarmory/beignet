@@ -13,25 +13,25 @@ func TestBuildArm64Bootstrap_StrictCompatibility(t *testing.T) {
 		t.Skip("darwin/arm64 only")
 	}
 
-	cases := [][4]uint64{
-		{0, 0, 0, 0},
-		{1, 2, 3, 4},
-		{0xffff, 0x10000, 0x12345678, 0xdeadbeef},
-		{0x1122334455667788, 0x8877665544332211, 0x0, 0xffffffffffffffff},
-		{0x1000, 0x2000, 0x3000, 0x4000},
+	cases := [][6]uint64{
+		{0, 0, 0, 0, 0, 0},
+		{1, 2, 3, 4, 5, 6},
+		{0xffff, 0x10000, 0x12345678, 0xdeadbeef, 0x95b0dff21a9c8acb, 0x1},
+		{0x1122334455667788, 0x8877665544332211, 0x0, 0xffffffffffffffff, 0x52471d11e90c5676, 0x1},
+		{0x1000, 0x2000, 0x3000, 0x4000, 0x95b0dff21a9c8acb, 0x1},
 	}
 
 	r := rand.New(rand.NewSource(1337))
 	for i := 0; i < 32; i++ {
-		cases = append(cases, [4]uint64{r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64()})
+		cases = append(cases, [6]uint64{r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64()})
 	}
 
 	for i, tc := range cases {
-		got, err := buildArm64Bootstrap(tc[0], tc[1], tc[2], tc[3])
+		got, err := buildArm64Bootstrap(tc[0], tc[1], tc[2], tc[3], nil, tc[5])
 		if err != nil {
 			t.Fatalf("case %d: buildArm64Bootstrap error: %v", i, err)
 		}
-		want := buildArm64BootstrapHardcoded(tc[0], tc[1], tc[2], tc[3])
+		want := buildArm64BootstrapHardcoded(tc[0], tc[1], tc[2], tc[3], tc[5])
 
 		if len(got) != arm64BootstrapLen {
 			t.Fatalf("case %d: bootstrap length got=%d want=%d", i, len(got), arm64BootstrapLen)
@@ -42,7 +42,7 @@ func TestBuildArm64Bootstrap_StrictCompatibility(t *testing.T) {
 	}
 }
 
-func buildArm64BootstrapHardcoded(payloadOffset, payloadSize, symbolOffset, loaderEntryOffsetAbs uint64) []byte {
+func buildArm64BootstrapHardcoded(payloadOffset, payloadSize, entryHash, loaderEntryAbs, flags uint64) []byte {
 	var out []byte
 
 	// adr x9, #0
@@ -55,12 +55,14 @@ func buildArm64BootstrapHardcoded(payloadOffset, payloadSize, symbolOffset, load
 	// x1 = payloadSize
 	out = appendMovImm64XHardcoded(out, 1, payloadSize)
 
-	// x2 = base + symbolOffset
-	out = appendMovImm64XHardcoded(out, 2, symbolOffset)
-	out = appendU32LEHardcoded(out, encADDRegXHardcoded(2, 2, 9))
+	// x2 = entry symbol hash
+	out = appendMovImm64XHardcoded(out, 2, entryHash)
+
+	// x3 = loader flags
+	out = appendMovImm64XHardcoded(out, 3, flags)
 
 	// x16 = base + loaderEntryOffsetAbs
-	out = appendMovImm64XHardcoded(out, 16, loaderEntryOffsetAbs)
+	out = appendMovImm64XHardcoded(out, 16, loaderEntryAbs)
 	out = appendU32LEHardcoded(out, encADDRegXHardcoded(16, 16, 9))
 
 	// br x16

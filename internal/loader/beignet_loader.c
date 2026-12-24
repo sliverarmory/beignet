@@ -242,6 +242,9 @@ typedef void (*DiagnosticsClearError_ptr)(void* diag);
 typedef bool (*DiagnosticsHasError_ptr)(const void* diag);
 
 // Legacy dyld API wrappers (exported by libdyld). These are stable and work
+// under Rosetta for x86_64 bundles. NSLookupSymbolInModule only matches a
+// symbol name; when the module exports a single default entry point the hash
+// argument is treated as a symbol name by a small wrapper below.
 // under Rosetta for x86_64 bundles, whereas the dyld4 internals used below are
 // more fragile across versions/architectures.
 typedef int (*NSCreateObjectFileImageFromMemory_ptr)(const void* mem, size_t size, void** outOFI);
@@ -253,13 +256,33 @@ typedef bool (*NSDestroyObjectFileImage_ptr)(void* ofi);
 static void* syscall_mmap(void* addr, uint64_t length, int prot, int flags, int fd, uint64_t offset);
 static int syscall_mprotect(void* addr, uint64_t length, int prot);
 
-static int string_compare(const char* s1, const char* s2)
+#define BEIGNET_FLAG_SKIP_DYLD_REGISTRATION 0x1u
+
+// FNV-1a 64-bit. Symbol and path lookups compare precomputed hashes instead of
+// embedding literal names in the loader image.
+#define FNV1A64_OFFSET_BASIS 0xcbf29ce484222325ULL
+#define FNV1A64_PRIME 0x100000001b3ULL
+
+static uint64_t fnv1a64_cstr(const char* s)
 {
-  while (*s1 != '\0' && *s1 == *s2) {
-    s1++;
-    s2++;
+  uint64_t h = FNV1A64_OFFSET_BASIS;
+  while (*s != '\0') {
+    h ^= (uint8_t)(unsigned char)*s++;
+    h *= FNV1A64_PRIME;
   }
-  return (*(unsigned char*)s1) - (*(unsigned char*)s2);
+  return h;
+}
+
+// Hash of a fixed 16-byte Mach-O name field (segname/sectname are 16 bytes,// zero padded, and not guaranteed NUL-terminated).
+static uint64_t fnv1a64_fixed16(const char* s16)
+{
+  uint64_t h = FNV1A64_OFFSET_BASIS;
+  const unsigned char* p = (const unsigned char*)s16;
+  for (int i = 0; i < 16; i++) {
+    h ^= p[i];
+    h *= FNV1A64_PRIME;
+  }
+  return h;
 }
 
 static void* memcpy2(void* dest, const void* src, size_t len)
@@ -768,7 +791,7 @@ static int syscall_munmap(void* addr, uint64_t length)
   return syscall_vm_call(0x2000049, addr, length, 0); // #73 (two arguments)
 }
 
-static void* find_symbol(uint64_t base, const char* symbol, uint64_t offset)
+static void* find_symbol(uint64_t base, uint64_t symbolHash, uint64_t offset)
 {
   struct segment_command_64 *sc, *linkedit, *text;
   struct load_command* lc;
@@ -787,9 +810,9 @@ static void* find_symbol(uint64_t base, const char* symbol, uint64_t offset)
     } else if (lc->cmd == LC_SEGMENT_64) {
       sc = (struct segment_command_64*)lc;
       char* segname = ((struct segment_command_64*)lc)->segname;
-      if (string_compare(segname, "__LINKEDIT") == 0) {
+      if (fnv1a64_fixed16(segname) == 0x93dd45ca2f420af3ULL /* "__LINKEDIT" */) {
         linkedit = sc;
-      } else if (string_compare(segname, "__TEXT") == 0) {
+      } else if (fnv1a64_fixed16(segname) == 0xd30aad1d86838784ULL /* "__TEXT" */) {
         text = sc;
       }
     }
@@ -806,7 +829,7 @@ static void* find_symbol(uint64_t base, const char* symbol, uint64_t offset)
   nl = (struct nlist_64*)(base + file_slide + symtab->symoff);
   for (int i = 0; i < symtab->nsyms; i++) {
     char* name = strtab + nl[i].n_un.n_strx;
-    if (string_compare(name, symbol) == 0) {
+    if (fnv1a64_cstr(name) == symbolHash) {
       if (nl[i].n_value == 0) {
         continue;
       }
@@ -817,17 +840,17 @@ static void* find_symbol(uint64_t base, const char* symbol, uint64_t offset)
   return 0;
 }
 
-static void* find_section(uint64_t base, const char* segName, const char* sectName, uint64_t slide)
+static void* find_section(uint64_t base, uint64_t segHash, uint64_t sectHash, uint64_t slide)
 {
   struct mach_header_64* mh = (struct mach_header_64*)base;
   struct load_command* lc = (struct load_command*)(base + sizeof(*mh));
   for (uint32_t i = 0; i < mh->ncmds; i++) {
     if (lc->cmd == LC_SEGMENT_64) {
       struct segment_command_64* seg = (struct segment_command_64*)lc;
-      if (string_compare(seg->segname, segName) == 0) {
+      if (fnv1a64_fixed16(seg->segname) == segHash) {
         struct section_64* sect = (struct section_64*)((char*)seg + sizeof(*seg));
         for (uint32_t j = 0; j < seg->nsects; j++) {
-          if (string_compare(sect->sectname, sectName) == 0) {
+          if (fnv1a64_fixed16(sect->sectname) == sectHash) {
             return (void*)(sect->addr + slide);
           }
           sect++;
@@ -839,7 +862,7 @@ static void* find_section(uint64_t base, const char* segName, const char* sectNa
   return 0;
 }
 
-static uint64_t find_cache_image(uint64_t shared_region_start, const struct dyld_cache_header* header, const char* wantPath, uint64_t slide)
+static uint64_t find_cache_image(uint64_t shared_region_start, const struct dyld_cache_header* header, uint64_t wantPathHash, uint64_t slide)
 {
   uint32_t imagesCount = header->imagesCountOld;
   if (imagesCount == 0) {
@@ -852,7 +875,7 @@ static uint64_t find_cache_image(uint64_t shared_region_start, const struct dyld
   struct dyld_cache_image_info* img = (struct dyld_cache_image_info*)((char*)header + imagesOffset);
   for (uint32_t i = 0; i < imagesCount; i++) {
     const char* path = (const char*)shared_region_start + img[i].pathFileOffset;
-    if (string_compare(path, wantPath) == 0) {
+    if (fnv1a64_cstr(path) == wantPathHash) {
       return img[i].address + slide;
     }
   }
@@ -929,9 +952,9 @@ static void exit_writable_dyld_state_lock(void* mm, LockLock_ptr lockFunc, Write
   unlockFunc(mm);
 }
 
-__attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buffer_size, const char* entry_symbol)
+__attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buffer_size, uint64_t entry_symbol_hash, uint64_t flags)
 {
-  if (buffer_ro == 0 || buffer_size == 0 || entry_symbol == 0) {
+  if (buffer_ro == 0 || buffer_size == 0 || entry_symbol_hash == 0) {
     return 1;
   }
 
@@ -958,17 +981,17 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   // Slide between the on-disk/shared-cache VM addresses and this process' mapping.
   uint64_t slide = (uint64_t)header - sfm->address;
 
-  uint64_t libdyld = find_cache_image(shared_region_start, header, "/usr/lib/system/libdyld.dylib", slide);
+  uint64_t libdyld = find_cache_image(shared_region_start, header, 0x66fd463a4aaf50f3ULL /* "/usr/lib/system/libdyld.dylib" */, slide);
   if (libdyld == 0) {
     return 2;
   }
-  uint64_t dyld = find_cache_image(shared_region_start, header, "/usr/lib/dyld", slide);
+  uint64_t dyld = find_cache_image(shared_region_start, header, 0xd238a6b6880ec5eeULL /* "/usr/lib/dyld" */, slide);
   if (dyld == 0) {
     return 2;
   }
 
   // libdyld provides a pointer to RuntimeState/APIs in a tiny section.
-  void* apis_sec = find_section(libdyld, "__TPRO_CONST", "__dyld_apis", slide);
+  void* apis_sec = find_section(libdyld, 0x720a80e2bc8ca764ULL /* "__TPRO_CONST" */, 0x9654fe92d2a3e708ULL /* "__dyld_apis" */, slide);
   if (!apis_sec) {
     return 3;
   }
@@ -1024,13 +1047,13 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   // x86_64 path: always use NS* in-memory loading. For MH_DYLIB, normalize to
   // MH_BUNDLE first to keep loading memory-only.
   NSCreateObjectFileImageFromMemory_ptr NSCreateObjectFileImageFromMemory_func =
-      (NSCreateObjectFileImageFromMemory_ptr)find_symbol(libdyld, "_NSCreateObjectFileImageFromMemory", slide);
-  NSLinkModule_ptr NSLinkModule_func = (NSLinkModule_ptr)find_symbol(libdyld, "_NSLinkModule", slide);
+      (NSCreateObjectFileImageFromMemory_ptr)find_symbol(libdyld, 0x4998a508a7607c86ULL /* "_NSCreateObjectFileImageFromMemory" */, slide);
+  NSLinkModule_ptr NSLinkModule_func = (NSLinkModule_ptr)find_symbol(libdyld, 0x94a31c1517dd2b65ULL /* "_NSLinkModule" */, slide);
   NSLookupSymbolInModule_ptr NSLookupSymbolInModule_func =
-      (NSLookupSymbolInModule_ptr)find_symbol(libdyld, "_NSLookupSymbolInModule", slide);
-  NSAddressOfSymbol_ptr NSAddressOfSymbol_func = (NSAddressOfSymbol_ptr)find_symbol(libdyld, "_NSAddressOfSymbol", slide);
+      (NSLookupSymbolInModule_ptr)find_symbol(libdyld, 0xfe333c65446dfe64ULL /* "_NSLookupSymbolInModule" */, slide);
+  NSAddressOfSymbol_ptr NSAddressOfSymbol_func = (NSAddressOfSymbol_ptr)find_symbol(libdyld, 0x1f66b5a25dd47a1aULL /* "_NSAddressOfSymbol" */, slide);
   NSDestroyObjectFileImage_ptr NSDestroyObjectFileImage_func =
-      (NSDestroyObjectFileImage_ptr)find_symbol(libdyld, "_NSDestroyObjectFileImage", slide);
+      (NSDestroyObjectFileImage_ptr)find_symbol(libdyld, 0xa90102f76df88f05ULL /* "_NSDestroyObjectFileImage" */, slide);
 
   if (!NSCreateObjectFileImageFromMemory_func || !NSLinkModule_func || !NSLookupSymbolInModule_func || !NSAddressOfSymbol_func ||
       !NSDestroyObjectFileImage_func) {
@@ -1050,13 +1073,54 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   }
 
   // NSLINKMODULE_OPTION_RETURN_ON_ERROR (0x4)
-  void* module = NSLinkModule_func(ofi, "mem", 0x4);
+  void* module = NSLinkModule_func(ofi, "m", 0x4);
   if (!module) {
     (void)NSDestroyObjectFileImage_func(ofi);
     return 17;
   }
 
-  void* sym = NSLookupSymbolInModule_func(module, entry_symbol);
+  // NSLookupSymbolInModule needs a literal name. The entry symbol's name is
+  // not embedded in the loader image; recover it from the staged module's own
+  // string table by scanning for the symbol whose FNV-1a hash matches.
+  const char* entryName = 0;
+  {
+    struct mach_header_64* smh = (struct mach_header_64*)nsImage;
+    struct load_command* slc = (struct load_command*)((char*)nsImage + sizeof(struct mach_header_64));
+    struct symtab_command* ssymtab = 0;
+    struct segment_command_64* slinkedit = 0;
+    struct segment_command_64* stext = 0;
+    for (uint32_t i = 0; i < smh->ncmds; i++) {
+      if (slc->cmd == LC_SYMTAB) {
+        ssymtab = (struct symtab_command*)slc;
+      } else if (slc->cmd == LC_SEGMENT_64) {
+        struct segment_command_64* seg = (struct segment_command_64*)slc;
+        if (fnv1a64_fixed16(seg->segname) == 0x93dd45ca2f420af3ULL /* "__LINKEDIT" */) {
+          slinkedit = seg;
+        } else if (fnv1a64_fixed16(seg->segname) == 0xd30aad1d86838784ULL /* "__TEXT" */) {
+          stext = seg;
+        }
+      }
+      slc = (struct load_command*)((char*)slc + slc->cmdsize);
+    }
+    if (ssymtab && slinkedit && stext) {
+      unsigned long fileSlide = slinkedit->vmaddr - stext->vmaddr - slinkedit->fileoff;
+      char* sstrtab = (char*)((char*)nsImage + fileSlide + ssymtab->stroff);
+      struct nlist_64* snl = (struct nlist_64*)((char*)nsImage + fileSlide + ssymtab->symoff);
+      for (uint32_t i = 0; i < ssymtab->nsyms; i++) {
+        if ((snl[i].n_type & N_EXT) && snl[i].n_value != 0) {
+          if (fnv1a64_cstr(sstrtab + snl[i].n_un.n_strx) == entry_symbol_hash) {
+            entryName = sstrtab + snl[i].n_un.n_strx;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!entryName) {
+    (void)NSDestroyObjectFileImage_func(ofi);
+    return 12;
+  }
+  void* sym = NSLookupSymbolInModule_func(module, entryName);
   if (!sym) {
     (void)NSDestroyObjectFileImage_func(ofi);
     return 12;
@@ -1067,10 +1131,14 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
     return 12;
   }
 
+  if (!ns_addr_entry) {
+    (void)NSDestroyObjectFileImage_func(ofi);
+    return 12;
+  }
+
   void (*ns_entry_func)(void) = (void (*)(void))ns_addr_entry;
   // The object file image keeps its own copy of the module bytes, so the
   // staging buffers are no longer needed once the entry point is resolved.
-  (void)syscall_munmap(nsImage, (uint64_t)nsImageLen);
   if (depackedMapping) {
     (void)syscall_munmap(depackedMapping, depackedLen);
   } else {
@@ -1081,43 +1149,33 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   return 0;
 #endif
 
-  // Resolve the dyld4 internals we need from /usr/lib/dyld.
-  JustInTimeLoaderMake2_ptr JustInTimeLoaderMake2_func = (JustInTimeLoaderMake2_ptr)find_symbol(
-      dyld, "__ZN5dyld416JustInTimeLoader4makeERNS_12RuntimeStateEPKN5dyld39MachOFileEPKcRKNS_6FileIDEybbbtPKN6mach_o6LayoutE", slide);
-  WithVMLayout_ptr WithVMLayout_func =
-      (WithVMLayout_ptr)find_symbol(dyld, "__ZNK5dyld313MachOAnalyzer12withVMLayoutER11DiagnosticsU13block_pointerFvRKN6mach_o6LayoutEE", slide);
-  AnalyzeSegmentsLayout_ptr AnalyzeSegmentsLayout_func =
-      (AnalyzeSegmentsLayout_ptr)find_symbol(dyld, "__ZNK5dyld39MachOFile21analyzeSegmentsLayoutERyRb", slide);
-  WithRegions_ptr WithRegions_func = (WithRegions_ptr)find_symbol(
-      dyld, "__ZN5dyld416JustInTimeLoader11withRegionsEPKN5dyld39MachOFileEU13block_pointerFvRKNS1_5ArrayINS_6Loader6RegionEEEE", slide);
+  // Resolve the dyld4 internals we need from /usr/lib/dyld. Symbols are
+  // looked up by FNV-1a hash so the loader image carries no literal names.
+  JustInTimeLoaderMake2_ptr JustInTimeLoaderMake2_func = (JustInTimeLoaderMake2_ptr)find_symbol(dyld, 0xb581642b2e31c94aULL, slide);
+  WithVMLayout_ptr WithVMLayout_func = (WithVMLayout_ptr)find_symbol(dyld, 0x85c80b3652c23262ULL, slide);
+  AnalyzeSegmentsLayout_ptr AnalyzeSegmentsLayout_func = (AnalyzeSegmentsLayout_ptr)find_symbol(dyld, 0x5ff4a45fda878be7ULL, slide);
+  WithRegions_ptr WithRegions_func = (WithRegions_ptr)find_symbol(dyld, 0x9738d47d1c6d177bULL, slide);
   // macOS 27 dyld uses UnsafeHeader directly, removing the withVMLayout step.
   // Select a complete ABI pair by symbol availability, not the OS version.
-  JustInTimeLoaderMake3_ptr JustInTimeLoaderMake3_func = (JustInTimeLoaderMake3_ptr)find_symbol(
-      dyld, "__ZN5dyld416JustInTimeLoader4makeERNS_12RuntimeStateEPKN6mach_o12UnsafeHeaderEPKcRKNS_6FileIDEybbbt", slide);
-  WithRegionsSpan_ptr WithRegionsSpan_func = (WithRegionsSpan_ptr)find_symbol(
-      dyld, "__ZN5dyld416JustInTimeLoader11withRegionsEPKN6mach_o12UnsafeHeaderEU13block_pointerFvNSt3__14spanIKNS_6Loader6RegionELm18446744073709551615EEEE", slide);
+  JustInTimeLoaderMake3_ptr JustInTimeLoaderMake3_func = (JustInTimeLoaderMake3_ptr)find_symbol(dyld, 0xa3576529bcd0c4faULL, slide);
+  WithRegionsSpan_ptr WithRegionsSpan_func = (WithRegionsSpan_ptr)find_symbol(dyld, 0x4266a1acba2b9633ULL, slide);
   bool useUnsafeHeader = JustInTimeLoaderMake3_func && WithRegionsSpan_func;
-  LoadDependents_ptr LoadDependents_func =
-      (LoadDependents_ptr)find_symbol(dyld, "__ZN5dyld46Loader14loadDependentsER11DiagnosticsRNS_12RuntimeStateERKNS0_11LoadOptionsE", slide);
-  ApplyFixups_ptr ApplyFixups_func = (ApplyFixups_ptr)find_symbol(
-      dyld, "__ZNK5dyld46Loader11applyFixupsER11DiagnosticsRNS_12RuntimeStateERNS_34DyldCacheDataConstLazyScopedWriterEbPN3lsl6VectorINSt3__14pairIPKS0_PKcEEEE", slide);
-  IncDlRefCount_ptr IncDlRefCount_func =
-      (IncDlRefCount_ptr)find_symbol(dyld, "__ZN5dyld412RuntimeState13incDlRefCountEPKNS_6LoaderE", slide);
-  RunInitializers_ptr RunInitializers_func =
-      (RunInitializers_ptr)find_symbol(dyld, "__ZNK5dyld46Loader38runInitializersBottomUpPlusUpwardLinksERNS_12RuntimeStateE", slide);
-  NotifyLoadSpan_ptr NotifyLoadSpan_func = (NotifyLoadSpan_ptr)find_symbol(
-      dyld, "__ZN5dyld412RuntimeState10notifyLoadERKNSt3__14spanIPKNS_6LoaderELm18446744073709551615EEE", slide);
-  NotifyLoadArray_ptr NotifyLoadArray_func = (NotifyLoadArray_ptr)find_symbol(
-      dyld, "__ZN5dyld412RuntimeState10notifyLoadERKN5dyld35ArrayIPKNS_6LoaderEEE", slide);
+  LoadDependents_ptr LoadDependents_func = (LoadDependents_ptr)find_symbol(dyld, 0x4692a6b05112611dULL, slide);
+  ApplyFixups_ptr ApplyFixups_func = (ApplyFixups_ptr)find_symbol(dyld, 0xc112cd4673681386ULL, slide);
+  IncDlRefCount_ptr IncDlRefCount_func = (IncDlRefCount_ptr)find_symbol(dyld, 0xaa500839147a76cdULL, slide);
+  RunInitializers_ptr RunInitializers_func = (RunInitializers_ptr)find_symbol(dyld, 0xeaac0795a32c6716ULL, slide);
+  NotifyLoadSpan_ptr NotifyLoadSpan_func = (NotifyLoadSpan_ptr)find_symbol(dyld, 0xa582a21f09c5092bULL, slide);
+  NotifyLoadArray_ptr NotifyLoadArray_func = (NotifyLoadArray_ptr)find_symbol(dyld, 0x0b5c769253948f46ULL, slide);
 
-  DiagnosticsCtor_ptr DiagnosticsCtor_func = (DiagnosticsCtor_ptr)find_symbol(dyld, "__ZN11DiagnosticsC1Ev", slide);
-  DiagnosticsClearError_ptr DiagnosticsClearError_func = (DiagnosticsClearError_ptr)find_symbol(dyld, "__ZN11Diagnostics10clearErrorEv", slide);
-  DiagnosticsHasError_ptr DiagnosticsHasError_func = (DiagnosticsHasError_ptr)find_symbol(dyld, "__ZNK11Diagnostics8hasErrorEv", slide);
+  DiagnosticsCtor_ptr DiagnosticsCtor_func = (DiagnosticsCtor_ptr)find_symbol(dyld, 0x91019624d9f14becULL, slide);
+  DiagnosticsClearError_ptr DiagnosticsClearError_func = (DiagnosticsClearError_ptr)find_symbol(dyld, 0xbcc1227120c3c7ccULL, slide);
+  DiagnosticsHasError_ptr DiagnosticsHasError_func = (DiagnosticsHasError_ptr)find_symbol(dyld, 0x89a034412c0f3a2bULL, slide);
 
+  bool skipDyldRegistration = (flags & BEIGNET_FLAG_SKIP_DYLD_REGISTRATION) != 0;
   if ((!useUnsafeHeader && (!JustInTimeLoaderMake2_func || !WithVMLayout_func || !WithRegions_func)) ||
       !AnalyzeSegmentsLayout_func || !LoadDependents_func ||
       !ApplyFixups_func || !IncDlRefCount_func || !RunInitializers_func || !DiagnosticsCtor_func || !DiagnosticsClearError_func ||
-      !DiagnosticsHasError_func || (!NotifyLoadSpan_func && !NotifyLoadArray_func)) {
+      !DiagnosticsHasError_func || (!skipDyldRegistration && !NotifyLoadSpan_func && !NotifyLoadArray_func)) {
     return 4;
   }
 
@@ -1127,12 +1185,12 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 
 #if defined(__aarch64__)
   // Optional helpers for working with dyld's internal write-protected allocator/state.
-  MemoryManager_ptr MemoryManager_func = (MemoryManager_ptr)find_symbol(dyld, "__ZN3lsl13MemoryManager13memoryManagerEv", slide);
-  LockGuard_ptr LockGuard_func = (LockGuard_ptr)find_symbol(dyld, "__ZN3lsl13MemoryManager9lockGuardEv", slide);
-  WriteProtect_ptr WriteProtect_func = (WriteProtect_ptr)find_symbol(dyld, "__ZN3lsl13MemoryManager12writeProtectEb", slide);
-  LockUnlock_ptr LockUnlock_func = (LockUnlock_ptr)find_symbol(dyld, "__ZN3lsl4Lock6unlockEv", slide);
+  MemoryManager_ptr MemoryManager_func = (MemoryManager_ptr)find_symbol(dyld, 0x856f1a0cfeee62a0ULL, slide);
+  LockGuard_ptr LockGuard_func = (LockGuard_ptr)find_symbol(dyld, 0x071139ccf715accc9ULL, slide);
+  WriteProtect_ptr WriteProtect_func = (WriteProtect_ptr)find_symbol(dyld, 0x1a5ee0da1ddfe5c5ULL, slide);
+  LockUnlock_ptr LockUnlock_func = (LockUnlock_ptr)find_symbol(dyld, 0xb840465f7ab772d7ULL, slide);
   WithProtectedStack_ptr WithProtectedStack_func =
-      (WithProtectedStack_ptr)find_symbol(dyld, "__ZN3lsl14ProtectedStack18withProtectedStackEU13block_pointerFvvE", slide);
+      (WithProtectedStack_ptr)find_symbol(dyld, 0x03717b60fd346f6f8ULL, slide);
 
   void* mm = 0;
   void* protectedStack = 0;
@@ -1244,10 +1302,10 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
 	    DiagnosticsClearError_func(diag);
 	    *rtopLoader = 0;
 	    if (useUnsafeHeader) {
-	      *rtopLoader = (uint64_t)JustInTimeLoaderMake3_func(apis, (void*)loadAddress, "A", fileid, 0, false, true, false, 0);
+	      *rtopLoader = (uint64_t)JustInTimeLoaderMake3_func(apis, (void*)loadAddress, "a", fileid, 0, false, true, false, 0);
 	    } else {
 	      WithVMLayout_func((void*)loadAddress, diag, ^(const void* layout) {
-	        *rtopLoader = (uint64_t)JustInTimeLoaderMake2_func(apis, (void*)loadAddress, "A", fileid, 0, false, true, false, 0, layout);
+	        *rtopLoader = (uint64_t)JustInTimeLoaderMake2_func(apis, (void*)loadAddress, "a", fileid, 0, false, true, false, 0, layout);
 	      });
 	    }
 	    if (DiagnosticsHasError_func(diag)) {
@@ -1352,7 +1410,9 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   // Match dyld's lifecycle: register images (including Objective-C classes)
   // before running initializers. Both can re-enter dlopen, so call them after
   // leaving the protected stack and writable-state callback above.
-  if (pendingLoads->_usedCount != 0) {
+  // With SkipDyldRegistration, images are loaded and initialized without being
+  // added to dyld's image list, so dyld/APIs do not report them.
+  if (!skipDyldRegistration && pendingLoads->_usedCount != 0) {
     if (NotifyLoadSpan_func) {
       struct SpanOfLoaderPointers loaders = { pendingLoads->_elements, pendingLoads->_usedCount };
       NotifyLoadSpan_func(apis, &loaders);
@@ -1371,7 +1431,7 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   for (uint32_t i = 0; i < loadedMh->ncmds; i++) {
     if (llc->cmd == LC_SEGMENT_64) {
       struct segment_command_64* seg = (struct segment_command_64*)llc;
-      if (string_compare(seg->segname, "__TEXT") == 0) {
+      if (fnv1a64_fixed16(seg->segname) == 0xd30aad1d86838784ULL /* "__TEXT" */) {
         loadedText = seg;
         break;
       }
@@ -1386,7 +1446,7 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   }
 
   uint64_t imageSlide = loadAddress - loadedText->vmaddr;
-  void* addr_entry = find_symbol((uint64_t)loadAddress, entry_symbol, imageSlide);
+  void* addr_entry = find_symbol((uint64_t)loadAddress, entry_symbol_hash, imageSlide);
   if (!addr_entry) {
     return 12;
   }
@@ -1410,6 +1470,6 @@ int main(int argc, char** argv)
 {
   (void)argc;
   (void)argv;
-  (void)beignet_loader(0, 0, 0);
+  (void)beignet_loader(0, 0, 0, 0);
   return 0;
 }

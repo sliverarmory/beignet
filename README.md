@@ -12,6 +12,13 @@ Optionally compress the staged dylib with aPLib (AP32):
 
 `./beignet --compress --out payload.bin ./payload.dylib`
 
+Optionally load the module without registering it in dyld's image list
+(arm64 dyld4 path only; `_dyld_image_count` and friends will not report it.
+Objective-C and Swift runtime behavior that depends on image load
+notifications may be affected):
+
+`./beignet --skip-dyld-registration --out payload.bin ./payload.dylib`
+
 ### Compile from Source
 
 `make`
