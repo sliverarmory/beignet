@@ -21,7 +21,7 @@ jobs:
   genstager:
     name: Generate stagers (darwin/arm64 + darwin/amd64)
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - name: Check Out Code
@@ -195,7 +195,7 @@ jobs:
     name: iOS Build
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: genstager
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 10
     steps:
       - name: Check Out Code
