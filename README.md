@@ -8,6 +8,14 @@ Convert a dylib to a raw shellcode buffer:
 
 `./beignet --out payload.bin ./payload.dylib`
 
+The shellcode must be mapped at a page boundary in a mapping containing only the
+generated buffer. During loading, the staged payload is made non-executable and
+wiped after use. Before calling the payload entry point, a separate cleanup
+trampoline unmaps the original shellcode mapping, including the bootstrap and
+loader. Callers should treat the mapping as consumed and must not access it after
+the shellcode returns. Each successful load retains one independent RX page for
+the cleanup trampoline.
+
 Optionally compress the staged dylib with aPLib (AP32):
 
 `./beignet --compress --out payload.bin ./payload.dylib`
