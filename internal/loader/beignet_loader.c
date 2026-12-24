@@ -1104,10 +1104,22 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
     }
     if (ssymtab && slinkedit && stext) {
       unsigned long fileSlide = slinkedit->vmaddr - stext->vmaddr - slinkedit->fileoff;
+      // The copy is a flat file image; symoff/stroff are file-relative. Reject
+      // tables that would read outside the buffer.
+      uint64_t symBytes = (uint64_t)ssymtab->nsyms * sizeof(struct nlist_64);
+      if ((uint64_t)fileSlide + ssymtab->symoff + symBytes > (uint64_t)nsImageLen ||
+          (uint64_t)fileSlide + ssymtab->stroff > (uint64_t)nsImageLen) {
+        (void)NSDestroyObjectFileImage_func(ofi);
+        return 12;
+      }
       char* sstrtab = (char*)((char*)nsImage + fileSlide + ssymtab->stroff);
       struct nlist_64* snl = (struct nlist_64*)((char*)nsImage + fileSlide + ssymtab->symoff);
       for (uint32_t i = 0; i < ssymtab->nsyms; i++) {
         if ((snl[i].n_type & N_EXT) && snl[i].n_value != 0) {
+          uint64_t nameOff = (uint64_t)(uintptr_t)(sstrtab + snl[i].n_un.n_strx) - (uint64_t)(uintptr_t)nsImage;
+          if (nameOff >= (uint64_t)nsImageLen) {
+            continue;
+          }
           if (fnv1a64_cstr(sstrtab + snl[i].n_un.n_strx) == entry_symbol_hash) {
             entryName = sstrtab + snl[i].n_un.n_strx;
             break;
@@ -1172,6 +1184,19 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   DiagnosticsHasError_ptr DiagnosticsHasError_func = (DiagnosticsHasError_ptr)find_symbol(dyld, 0x89a034412c0f3a2bULL, slide);
 
   bool skipDyldRegistration = (flags & BEIGNET_FLAG_SKIP_DYLD_REGISTRATION) != 0;
+  if (skipDyldRegistration) {
+    // Modules with Objective-C content cannot skip registration: dyld notifies
+    // libobjc while running their initializers, and libobjc requires the prior
+    // map_images registration to resolve class data. Fall back to normal
+    // registration when the module has an __objc_classlist section.
+    // __objc_classlist lives in __DATA_CONST (or __DATA on older builds); check both.
+    if (find_section((uint64_t)(uintptr_t)buffer, 0x080fa0ff7e0b71efULL /* "__DATA_CONST" */,
+                     0x7eca289385a221b6ULL /* "__objc_classlist" */, 0) ||
+        find_section((uint64_t)(uintptr_t)buffer, 0xfca67bfc8d71d4e3ULL /* "__DATA" */,
+                     0x7eca289385a221b6ULL /* "__objc_classlist" */, 0)) {
+      skipDyldRegistration = false;
+    }
+  }
   if ((!useUnsafeHeader && (!JustInTimeLoaderMake2_func || !WithVMLayout_func || !WithRegions_func)) ||
       !AnalyzeSegmentsLayout_func || !LoadDependents_func ||
       !ApplyFixups_func || !IncDlRefCount_func || !RunInitializers_func || !DiagnosticsCtor_func || !DiagnosticsClearError_func ||
@@ -1410,9 +1435,25 @@ __attribute__((used, noinline)) int beignet_loader(void* buffer_ro, uint64_t buf
   // Match dyld's lifecycle: register images (including Objective-C classes)
   // before running initializers. Both can re-enter dlopen, so call them after
   // leaving the protected stack and writable-state callback above.
-  // With SkipDyldRegistration, images are loaded and initialized without being
-  // added to dyld's image list, so dyld/APIs do not report them.
-  if (!skipDyldRegistration && pendingLoads->_usedCount != 0) {
+  // With SkipDyldRegistration, the loaded module stays out of dyld's image
+  // list, but its dependencies are still registered: their Objective-C content
+  // must reach libobjc's map_images before any +load runs, otherwise
+  // superclass lookups in load_images dereference unregistered classes.
+  if (pendingLoads->_usedCount != 0) {
+    if (skipDyldRegistration) {
+      // The top loader is the module itself; keep only the dependencies.
+      uintptr_t kept = 0;
+      void** elements = pendingLoads->_elements;
+      for (uintptr_t i = 0; i < pendingLoads->_usedCount; i++) {
+        if (elements[i] != topLoader) {
+          elements[kept++] = elements[i];
+        }
+      }
+      pendingLoads->_usedCount = kept;
+      pendingLoads->_allocCount = kept;
+    }
+  }
+  if (pendingLoads->_usedCount != 0) {
     if (NotifyLoadSpan_func) {
       struct SpanOfLoaderPointers loaders = { pendingLoads->_elements, pendingLoads->_usedCount };
       NotifyLoadSpan_func(apis, &loaders);
