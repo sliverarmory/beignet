@@ -90,7 +90,7 @@ func TestDylibToShellcode_ObjectiveCSkipRegistration(t *testing.T) {
 		t.Fatalf("write shellcode: %v", err)
 	}
 	_ = os.Remove(markerPath)
-	out, err := exec.Command(runnerPath, scPath).CombinedOutput()
+	out, err := exec.Command(runnerPath, scPath, "--expect-unmapped").CombinedOutput()
 	if err != nil {
 		t.Fatalf("runner failed: %v\n%s", err, out)
 	}
@@ -223,6 +223,19 @@ func runShellcodeCases(t *testing.T, tmp, dylibPath, runnerPath string, runnerPr
 			if err != nil {
 				t.Fatalf("DylibFileToShellcode: %v", err)
 			}
+			if tc.name == "raw" {
+				payload, err := os.ReadFile(dylibPath)
+				if err != nil {
+					t.Fatalf("read payload: %v", err)
+				}
+				payloadOffset := bytes.Index(sc, payload)
+				if payloadOffset < 0 {
+					t.Fatal("raw payload not found in shellcode")
+				}
+				if payloadOffset%0x4000 != 0 {
+					t.Fatalf("payload offset %#x is not 16 KiB aligned", payloadOffset)
+				}
+			}
 
 			shellcodePath := filepath.Join(tmp, "shellcode-"+tc.name+".bin")
 			if err := os.WriteFile(shellcodePath, sc, 0o644); err != nil {
@@ -231,10 +244,10 @@ func runShellcodeCases(t *testing.T, tmp, dylibPath, runnerPath string, runnerPr
 
 			_ = os.Remove(markerPath)
 
-			cmd := exec.Command(runnerPath, shellcodePath)
+			cmd := exec.Command(runnerPath, shellcodePath, "--expect-unmapped")
 			if len(runnerPrefix) > 0 {
 				args := append([]string{}, runnerPrefix...)
-				args = append(args, runnerPath, shellcodePath)
+				args = append(args, runnerPath, shellcodePath, "--expect-unmapped")
 				cmd = exec.Command(args[0], args[1:]...)
 			}
 			out, err := cmd.CombinedOutput()

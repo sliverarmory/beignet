@@ -6,12 +6,21 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <mach/mach.h>
+#include <mach/vm_region.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
 static void* g_shellcode_base = 0;
+
+extern kern_return_t mach_vm_region_recurse(vm_map_t target_task,
+                                            mach_vm_address_t* address,
+                                            mach_vm_size_t* size,
+                                            natural_t* nesting_depth,
+                                            vm_region_recurse_info_t info,
+                                            mach_msg_type_number_t* info_count);
 
 static void print_backtrace(uintptr_t pc) {
   Dl_info dli;
@@ -89,11 +98,74 @@ static int read_all(int fd, unsigned char* buf, size_t n) {
   return 0;
 }
 
+static int get_region_object_id(void* mem, vm_object_id_t* object_id) {
+  mach_vm_address_t query = (mach_vm_address_t)mem;
+  mach_vm_address_t address = query;
+  mach_vm_size_t region_size = 0;
+  natural_t depth = 0;
+  vm_region_submap_info_data_64_t info;
+  mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+  kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &address, &region_size,
+                                            &depth, (vm_region_recurse_info_t)&info,
+                                            &count);
+  if (kr != KERN_SUCCESS || query < address || query >= address + region_size) {
+    fprintf(stderr, "failed to identify shellcode mapping: %d\n", kr);
+    return -1;
+  }
+  *object_id = info.object_id_full;
+  return 0;
+}
+
+static int check_unmapped(void* mem, size_t size, vm_object_id_t original_object_id,
+                          const unsigned char original_prefix[16]) {
+  for (size_t off = 0; off < size; off += 0x1000) {
+    mach_vm_address_t query = (mach_vm_address_t)mem + off;
+    mach_vm_address_t address = query;
+    mach_vm_size_t region_size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &address, &region_size,
+                                              &depth, (vm_region_recurse_info_t)&info,
+                                              &count);
+    if (kr == KERN_SUCCESS) {
+      if (query >= address && query < address + region_size &&
+          info.object_id_full == original_object_id) {
+        if (off == 0 && (info.protection != (VM_PROT_READ | VM_PROT_EXECUTE) ||
+                         memcmp(mem, original_prefix, 16) != 0)) {
+          continue;
+        }
+        fprintf(stderr, "shellcode page still mapped at %p (offset 0x%zx, object 0x%llx)\n",
+                (unsigned char*)mem + off, off,
+                (unsigned long long)original_object_id);
+        return -1;
+      }
+      continue;
+    }
+    if (kr != KERN_INVALID_ADDRESS) {
+      fprintf(stderr, "mach_vm_region_recurse failed at offset 0x%zx: %d\n", off, kr);
+      return -1;
+    }
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
-  int wait_for_harness = argc == 3 && strcmp(argv[2], "--wait") == 0;
-  if (argc != 2 && !wait_for_harness) {
-    fprintf(stderr, "usage: %s <shellcode.bin> [--wait]\n", argv[0]);
+  int wait_for_harness = 0;
+  int expect_unmapped = 0;
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s <shellcode.bin> [--wait] [--expect-unmapped]\n", argv[0]);
     return 2;
+  }
+  for (int i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--wait") == 0) {
+      wait_for_harness = 1;
+    } else if (strcmp(argv[i], "--expect-unmapped") == 0) {
+      expect_unmapped = 1;
+    } else {
+      fprintf(stderr, "usage: %s <shellcode.bin> [--wait] [--expect-unmapped]\n", argv[0]);
+      return 2;
+    }
   }
 
   struct sigaction sa;
@@ -157,10 +229,19 @@ int main(int argc, char** argv) {
   }
 
   g_shellcode_base = mem;
+  vm_object_id_t original_object_id = 0;
+  if (expect_unmapped && get_region_object_id(mem, &original_object_id) != 0) {
+    return 1;
+  }
+  unsigned char original_prefix[16];
+  memcpy(original_prefix, mem, sizeof(original_prefix));
   int (*sc)(void) = (int (*)(void))mem;
   int rc = sc();
   if (rc != 0) {
     fprintf(stderr, "shellcode rc=%d\n", rc);
+    return 1;
+  }
+  if (expect_unmapped && check_unmapped(mem, size, original_object_id, original_prefix) != 0) {
     return 1;
   }
 

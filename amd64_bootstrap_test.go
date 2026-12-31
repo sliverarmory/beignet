@@ -22,7 +22,7 @@ func TestBuildAMD64Bootstrap_Layout(t *testing.T) {
 	}
 
 	for i, tc := range cases {
-		got, err := buildAMD64Bootstrap(tc[0], tc[1], tc[2], tc[3], nil, tc[5])
+		got, err := buildAMD64Bootstrap(tc[0], tc[1], tc[2], tc[3], nil, tc[5], tc[4])
 		if err != nil {
 			t.Fatalf("case %d: buildAMD64Bootstrap error: %v", i, err)
 		}
@@ -75,17 +75,17 @@ func TestBuildAMD64Bootstrap_Layout(t *testing.T) {
 		if !bytes.Equal(got[60:63], []byte{0x4c, 0x01, 0xc8}) {
 			t.Fatalf("case %d: unexpected add rax,r9 opcode", i)
 		}
-		if !bytes.Equal(got[63:67], []byte{0x48, 0x83, 0xec, 0x08}) {
-			t.Fatalf("case %d: unexpected stack alignment adjustment", i)
+		if !bytes.Equal(got[63:66], []byte{0x4d, 0x89, 0xc8}) {
+			t.Fatalf("case %d: unexpected mov r8,r9 opcode", i)
 		}
-		if !bytes.Equal(got[67:69], []byte{0xff, 0xd0}) {
-			t.Fatalf("case %d: unexpected call rax opcode", i)
+		if !bytes.Equal(got[66:68], []byte{0x49, 0xb9}) {
+			t.Fatalf("case %d: unexpected movabs r9 opcode", i)
 		}
-		if !bytes.Equal(got[69:73], []byte{0x48, 0x83, 0xc4, 0x08}) {
-			t.Fatalf("case %d: unexpected stack restoration", i)
+		if stagingSize := binary.LittleEndian.Uint64(got[68:76]); stagingSize != tc[4] {
+			t.Fatalf("case %d: staging size imm got=0x%x want=0x%x", i, stagingSize, tc[4])
 		}
-		if got[73] != 0xc3 {
-			t.Fatalf("case %d: unexpected ret opcode", i)
+		if !bytes.Equal(got[76:78], []byte{0xff, 0xe0}) {
+			t.Fatalf("case %d: unexpected jmp rax opcode", i)
 		}
 	}
 }

@@ -97,7 +97,7 @@ func DylibToShellcode(dylib []byte, opts Options) ([]byte, error) {
 	}
 	entryHash := fnv1a64(entrySymbol)
 
-	bootstrap, err := buildBootstrap(cpu, 0, 0, 0, 0, nil, 0)
+	bootstrap, err := buildBootstrap(cpu, 0, 0, 0, 0, nil, 0, 0)
 	if err != nil {
 		return nil, fmt.Errorf("beignet: build bootstrap (%s): %w", cpu, err)
 	}
@@ -111,10 +111,12 @@ func DylibToShellcode(dylib []byte, opts Options) ([]byte, error) {
 	loaderPad := int(loaderStart - uint64(len(bootstrap)))
 	loaderEntryAbs := loaderStart + loaderEntryOff
 
-	payloadStart := alignUp(loaderStart+uint64(len(loaderText)), 16)
+	const payloadAlign = 0x4000
+	payloadStart := alignUp(loaderStart+uint64(len(loaderText)), payloadAlign)
 	payloadSize := uint64(len(payload))
+	stagingSize := payloadStart + payloadSize
 
-	bootstrap, err = buildBootstrap(cpu, payloadStart, payloadSize, entryHash, loaderEntryAbs, entrySymbol, flags)
+	bootstrap, err = buildBootstrap(cpu, payloadStart, payloadSize, entryHash, loaderEntryAbs, entrySymbol, flags, stagingSize)
 	if err != nil {
 		return nil, fmt.Errorf("beignet: build bootstrap (%s): %w", cpu, err)
 	}
@@ -201,12 +203,12 @@ func readMachOSupportedSlice(path string) ([]byte, error) {
 	return b, nil
 }
 
-func buildBootstrap(cpu macho.Cpu, payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs uint64, entrySymbol []byte, flags uint64) ([]byte, error) {
+func buildBootstrap(cpu macho.Cpu, payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs uint64, entrySymbol []byte, flags, stagingSize uint64) ([]byte, error) {
 	switch cpu {
 	case macho.CpuArm64:
-		return buildArm64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs, entrySymbol, flags)
+		return buildArm64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs, entrySymbol, flags, stagingSize)
 	case macho.CpuAmd64:
-		return buildAMD64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs, entrySymbol, flags)
+		return buildAMD64Bootstrap(payloadOffset, payloadSize, entryHash, loaderEntryOffsetAbs, entrySymbol, flags, stagingSize)
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedArch, cpu)
 	}
